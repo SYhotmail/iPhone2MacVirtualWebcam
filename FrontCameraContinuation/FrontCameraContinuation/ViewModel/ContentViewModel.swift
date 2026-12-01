@@ -56,7 +56,7 @@ final class ContentViewModel {
                 return
             }
             defaults.set(streamSize.rawValue, forKey: Constants.streamSize)
-            preparePreview()
+            prepareCamera()
         }
     }
     
@@ -66,7 +66,7 @@ final class ContentViewModel {
                 return
             }
             defaults.set(cameraPosition.rawValue, forKey: Constants.cameraPosition)
-            preparePreview()
+            prepareCamera()
         }
     }
 
@@ -79,12 +79,7 @@ final class ContentViewModel {
         }
     }
 
-    var showFullScreenPreview = false
-    var isScanningPairingCode = false
-    /// Code found by the scanner; shown for confirmation once the scanner has fully closed.
-    @ObservationIgnored
-    private var scannedInvitation: PairingInvitation?
-    /// A scanned code waiting for the user to confirm pairing.
+    /// A code from an opened `cam2mac://` link waiting for the user to confirm pairing.
     var invitationToConfirm: PairingInvitation?
     private(set) var pairedMac: PairedMac?
     /// Reason the Mac gave for refusing this iPhone.
@@ -93,26 +88,21 @@ final class ContentViewModel {
     private var pendingPairing: (mac: PairedMac, hello: PairingHello)?
     
     private var cancellables = Set<AnyCancellable>()
-    private(set)var isPreviewVisible = false
-    
-    @ObservationIgnored
-    let previewAnimation = ContentViewModel.defaultPreviewAnimation
-    
-    static let defaultPreviewAnimation = Animation.spring(response: 0.38, dampingFraction: 0.88)
-    
-    private(set) var isStreamingRequested = false
-    private(set) var streamStatus: StreamStatus = .idle
-    
-    private let launchCoordinator: StreamingLaunchCoordinator
-    
-    private(set)var isStreaming = false {
+
+    /// True from Start until Stop, including while connecting or reconnecting; keeps the screen awake.
+    private(set) var isStreamingRequested = false {
         didSet {
-            guard oldValue != isStreaming else {
+            guard oldValue != isStreamingRequested else {
                 return
             }
-            Self.changeIdleTimer(isStreaming)
+            Self.changeIdleTimer(isStreamingRequested)
         }
     }
+    private(set) var streamStatus: StreamStatus = .idle
+
+    private let launchCoordinator: StreamingLaunchCoordinator
+
+    private(set) var isStreaming = false
     
     init(cameraStreamer: CameraStreamer,
          pipController: CameraPIPManager = .init(),
@@ -168,112 +158,47 @@ final class ContentViewModel {
         launchCoordinator.pendingStartRequestID
     }
 
-    private(set)var cameraPreviewId = UInt128(0)
-    
-    func handleFullScreenPreviewDismiss() {
-        assert(isPreviewVisible)
-        cameraPreviewId += 1
+    /// The Mac the stream screen shows: the paired one, or the one being paired right now.
+    /// `nil` means the pairing screen is shown.
+    var streamingMac: PairedMac? {
+        pendingPairing?.mac ?? pairedMac
     }
-    
-    private func preparePreview() {
+
+    /// One-line stream status, worded like the Android sender.
+    var statusLine: String {
+        switch streamStatus {
+        case .idle:
+            return "Not streaming"
+        case .connecting:
+            return "Connecting…"
+        case .waitingForReceiver:
+            return "Reconnecting: the Mac isn't reachable"
+        case .streaming:
+            return "Streaming"
+        case .attentionNeeded:
+            return "Couldn't reach the Mac. Make sure Cam2Mac is running nearby."
+        case .pairingNeeded:
+            return rejectionReason ?? "This Mac no longer accepts this iPhone. Forget it and pair again."
+        }
+    }
+
+    // MARK: - Camera
+
+    /// Starts the camera for the stream screen's preview.
+    func prepareCamera() {
         cameraStreamer.preparePreview(position: cameraPosition.avPosition,
                                       preset: streamSize.sessionPreset)
     }
 
-    var shouldAttachPreviewLayer: Bool {
-        isPreviewVisible || isStreamingRequested
-    }
-    
-    var isStreamingText: String {
-        switch streamStatus {
-        case .idle:
-            return "Camera is warmed up so you can frame the shot before sending it to your Mac."
-        case .connecting:
-            return "Trying to reach your Mac now. Keep the app open until the connection turns live."
-        case .waitingForReceiver:
-            return "The Mac receiver is offline right now. This iPhone will keep capturing and retry automatically until the Mac app is ready."
-        case .streaming:
-            return "Sending the camera feed to your Mac right now."
-        case .attentionNeeded:
-            return "We lost the connection before the stream went live. Make sure the Mac receiver is running and nearby (same Wi-Fi, or Wi-Fi turned on on both), then try again."
-        case .pairingNeeded:
-            return rejectionReason ?? "Pair this iPhone with your Mac: click Pair iPhone… in the Mac app and scan the code."
-        }
-    }
-
-    var statusTitle: String {
-        switch streamStatus {
-        case .idle:
-            return "Ready"
-        case .connecting:
-            return "Connecting"
-        case .waitingForReceiver:
-            return "Waiting for Mac"
-        case .streaming:
-            return "Live"
-        case .attentionNeeded:
-            return "Check Connection"
-        case .pairingNeeded:
-            return "Pairing Needed"
-        }
-    }
-
-    var statusDetail: String {
-        switch streamStatus {
-        case .idle:
-            return "Preview is available and the stream is not running."
-        case .connecting:
-            return "Trying to connect to your Mac receiver."
-        case .waitingForReceiver:
-            return "The receiver is not accepting connections yet. We will keep retrying in the background."
-        case .streaming:
-            return "Your Mac is receiving the camera feed."
-        case .attentionNeeded:
-            return "The Mac receiver did not accept the stream."
-        case .pairingNeeded:
-            return "Scan the pairing code shown on your Mac."
-        }
-    }
-
-    var primaryActionTitle: String {
-        switch streamStatus {
-        case .connecting, .waitingForReceiver, .streaming:
-            return "Stop Stream"
-        case .attentionNeeded:
-            return "Retry Stream"
-        case .idle:
-            return "Start Stream"
-        case .pairingNeeded:
-            return "Pair with Mac"
-        }
-    }
-
-    var primaryActionSymbol: String {
-        switch streamStatus {
-        case .connecting, .waitingForReceiver, .streaming:
-            return "stop.fill"
-        case .attentionNeeded:
-            return "arrow.clockwise"
-        case .idle:
-            return "bolt.fill"
-        case .pairingNeeded:
-            return "qrcode.viewfinder"
-        }
+    /// Releases the camera so the pairing screen's QR scanner can use it.
+    func releaseCamera() {
+        cameraStreamer.stopCapture()
     }
 
     // MARK: - Actions
 
-    func togglePreviewVisibility() {
-        if !isPreviewVisible, !isStreaming {
-            preparePreview()
-        }
-        isPreviewVisible.toggle()
-    }
-    
     func toggleStreaming() {
-        if streamStatus == .pairingNeeded {
-            beginPairingScan()
-        } else if isStreamingRequested {
+        if isStreamingRequested {
             stopStreaming()
         } else {
             startStreaming()
@@ -325,51 +250,21 @@ final class ContentViewModel {
 
     // MARK: - Pairing
 
-    /// Opens the QR scanner, releasing the camera it needs.
-    func beginPairingScan() {
-        stopStreaming()
-        cameraStreamer.stopCapture()
-        isScanningPairingCode = true
-    }
-
     /// Handles an opened `cam2mac://` link by asking the user to confirm.
     func handlePairingURL(_ url: URL) {
         guard let invitation = PairingInvitation(url: url) else {
             pairingLogger.error("Ignored invalid pairing link")
             return
         }
-        if isScanningPairingCode {
-            handleScannedInvitation(invitation)
-        } else {
-            invitationToConfirm = invitation
-        }
+        invitationToConfirm = invitation
     }
 
-    func handleScannedInvitation(_ invitation: PairingInvitation) {
-        scannedInvitation = invitation
-        isScanningPairingCode = false
-    }
-
-    /// Called after the scanner cover is gone; SwiftUI drops alerts presented while a cover is dismissing.
-    func pairingScannerDidDismiss() {
-        if let scannedInvitation {
-            self.scannedInvitation = nil
-            invitationToConfirm = scannedInvitation
-        } else {
-            preparePreview()
-        }
-    }
-
-    /// The user declined a scanned code; restart the camera the scanner had released.
     func cancelPairingConfirmation() {
-        guard invitationToConfirm != nil else {
-            return
-        }
         invitationToConfirm = nil
-        preparePreview()
     }
 
-    /// Registers this iPhone with the confirmed Mac by connecting with the one-time token.
+    /// Registers this iPhone with the Mac by connecting with the one-time token.
+    /// Called directly for codes scanned in the app, after confirmation for opened links.
     func confirmPairing(_ invitation: PairingInvitation) {
         invitationToConfirm = nil
         stopStreaming()
@@ -456,20 +351,6 @@ final class ContentViewModel {
             }
             .store(in: &cancellables)
     }
-
-    func supportedCameraStreamSizes() -> [StreamSize] {
-        StreamSize.allCases.filter { cameraStreamer.session.canSetSessionPreset($0.sessionPreset) }
-    }
-    
-    func toggleCameraPosition() {
-        switch cameraPosition {
-        case .front:
-            cameraPosition = .back
-        case .back:
-            cameraPosition = .front
-        }
-    }
-    
 
     private static func changeIdleTimer(_ isIdleTimerDisabled: Bool) {
         Task { @MainActor in

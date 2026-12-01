@@ -1,5 +1,5 @@
 //
-//  PairingScannerView.swift
+//  QRScanner.swift
 //  FrontCameraContinuation
 //
 
@@ -9,42 +9,13 @@ import Vision
 import VisionKit
 import os
 
-let pairingLogger = Logger(subsystem: "by.sy.FrontCameraContinuation", category: "pairing")
+/// Camera viewfinder that reports the first valid Cam2Mac pairing code it sees.
+struct QRScanner: UIViewControllerRepresentable {
+    let onInvitation: (PairingInvitation) -> Void
+    /// Called when a QR code that isn't a Cam2Mac pairing code comes into view.
+    let onOtherCode: () -> Void
 
-/// Full-screen QR scanner that reports the first valid Cam2Mac pairing code.
-struct PairingScannerView: View {
-    let onFound: (PairingInvitation) -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if QRScanner.isScannerSupported {
-                    QRScanner(onFound: onFound)
-                        .ignoresSafeArea()
-                } else {
-                    ContentUnavailableView(
-                        "Scanner Unavailable",
-                        systemImage: "qrcode.viewfinder",
-                        description: Text("Scan the code on your Mac with the Camera app instead, then tap the Cam2Mac banner.")
-                    )
-                }
-            }
-            .navigationTitle("Scan Mac Code")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
-                }
-            }
-        }
-    }
-}
-
-private struct QRScanner: UIViewControllerRepresentable {
-    let onFound: (PairingInvitation) -> Void
-    
-    static var isScannerSupported: Bool {
+    static var isScannerAvailable: Bool {
         DataScannerViewController.isSupported && DataScannerViewController.isAvailable
     }
 
@@ -59,6 +30,8 @@ private struct QRScanner: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {
+        context.coordinator.onInvitation = onInvitation
+        context.coordinator.onOtherCode = onOtherCode
         guard !uiViewController.isScanning else { return }
         // Scanning can only start once the scanner is on screen.
         DispatchQueue.main.async {
@@ -75,29 +48,37 @@ private struct QRScanner: UIViewControllerRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onFound: onFound)
+        Coordinator(onInvitation: onInvitation, onOtherCode: onOtherCode)
     }
 
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        private let onFound: (PairingInvitation) -> Void
+        var onInvitation: (PairingInvitation) -> Void
+        var onOtherCode: () -> Void
         private var didFind = false
 
-        init(onFound: @escaping (PairingInvitation) -> Void) {
-            self.onFound = onFound
+        init(onInvitation: @escaping (PairingInvitation) -> Void, onOtherCode: @escaping () -> Void) {
+            self.onInvitation = onInvitation
+            self.onOtherCode = onOtherCode
         }
 
         func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
             guard !didFind else { return }
+            var sawOtherCode = false
             for case let .barcode(barcode) in addedItems {
-                guard let value = barcode.payloadStringValue,
-                      let url = URL(string: value),
-                      let invitation = PairingInvitation(url: url) else {
+                guard let value = barcode.payloadStringValue else {
+                    continue
+                }
+                guard let url = URL(string: value), let invitation = PairingInvitation(url: url) else {
+                    sawOtherCode = true
                     continue
                 }
                 didFind = true
                 pairingLogger.info("Scanned pairing code for \(invitation.serviceName, privacy: .public)")
-                onFound(invitation)
+                onInvitation(invitation)
                 return
+            }
+            if sawOtherCode {
+                onOtherCode()
             }
         }
     }
