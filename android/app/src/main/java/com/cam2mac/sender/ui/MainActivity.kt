@@ -23,7 +23,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,11 +55,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
-                    Box(if (inPictureInPicture) Modifier else Modifier.safeDrawingPadding()) {
-                        SenderApp(viewModel, inPictureInPicture)
-                    }
+                    SenderApp(viewModel, inPictureInPicture)
                 }
             }
         }
@@ -109,9 +109,12 @@ fun SenderApp(viewModel: SenderViewModel, inPictureInPicture: Boolean = false) {
     }
 
     val pairing by viewModel.pairing.collectAsStateWithLifecycle()
-    when (val state = pairing) {
-        PairingState.Loading -> Unit
-        PairingState.Unpaired -> PairScreen(onInvitation = viewModel::pair)
-        is PairingState.Paired -> StreamScreen(viewModel, state.mac, inPictureInPicture)
+    val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    when {
+        pairing == PairingState.Loading -> Unit
+        isScanning -> PairScreen(onInvitation = viewModel::onPairingCodeScanned, onCancel = viewModel::cancelPairingScan)
+        else -> Box(if (inPictureInPicture) Modifier else Modifier.safeDrawingPadding()) {
+            HomeScreen(viewModel, (pairing as? PairingState.Paired)?.mac, inPictureInPicture)
+        }
     }
 }
