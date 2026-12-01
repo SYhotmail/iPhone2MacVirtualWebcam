@@ -40,9 +40,11 @@ import com.cam2mac.sender.pairing.PairedMac
 import com.cam2mac.sender.transport.StreamStatus
 import com.cam2mac.sender.video.CameraPipeline
 
-/** Front-camera preview with Start/Stop streaming to the paired Mac. */
+/**
+ * Front-camera preview with Start/Stop streaming to the paired Mac. In picture-in-picture only the preview shows.
+ */
 @Composable
-fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
+fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac, inPictureInPicture: Boolean = false) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val status by viewModel.status.collectAsStateWithLifecycle()
@@ -81,7 +83,7 @@ fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
     }
 
     Column(
-        Modifier.fillMaxSize().padding(16.dp),
+        Modifier.fillMaxSize().padding(if (inPictureInPicture) 0.dp else 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -101,8 +103,9 @@ fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
                     })
                 }
             },
-            modifier = Modifier.weight(1f).aspectRatio(3f / 4f),
+            modifier = if (inPictureInPicture) Modifier.fillMaxSize() else Modifier.weight(1f).aspectRatio(3f / 4f),
         )
+        if (inPictureInPicture) return@Column
 
         Text("Mac: ${mac.serviceName}", style = MaterialTheme.typography.titleMedium)
         Text(cameraError ?: status.description(), textAlign = TextAlign.Center)
