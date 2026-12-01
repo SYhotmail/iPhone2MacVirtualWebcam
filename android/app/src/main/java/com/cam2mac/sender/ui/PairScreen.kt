@@ -7,11 +7,15 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -38,9 +42,9 @@ import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Scans the pairing QR code the Mac app shows. */
+/** Scans the pairing QR code the Mac app shows, full screen like the iPhone app's `PairingScannerView`. */
 @Composable
-fun PairScreen(onInvitation: (PairingInvitation) -> Unit) {
+fun PairScreen(onInvitation: (PairingInvitation) -> Unit, onCancel: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnInvitation by rememberUpdatedState(onInvitation)
@@ -99,13 +103,19 @@ fun PairScreen(onInvitation: (PairingInvitation) -> Unit) {
         }
     }
 
-    Column(
-        Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text("Pair with your Mac", style = MaterialTheme.typography.headlineSmall)
-        AndroidView({ previewView }, Modifier.fillMaxWidth().aspectRatio(3f / 4f))
-        Text(message, textAlign = TextAlign.Center)
+    BackHandler(onBack = onCancel)
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView({ previewView }, Modifier.fillMaxSize())
+        Column(
+            Modifier.align(Alignment.BottomCenter).padding(24.dp)
+                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("Pair with your Mac", color = Color.White, style = MaterialTheme.typography.titleLarge)
+            Text(message, color = Color.White.copy(alpha = 0.85f), textAlign = TextAlign.Center)
+            TextButton(onClick = onCancel) { Text("Cancel", color = Color.White) }
+        }
     }
 }

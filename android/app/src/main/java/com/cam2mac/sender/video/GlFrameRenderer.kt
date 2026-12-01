@@ -51,6 +51,7 @@ class GlFrameRenderer {
     private var cameraHeight = 0
     private var rotationDegrees = 0
     private var mirror = true
+    @Volatile private var previewSource: Surface? = null
     private var released = false
     private var encoder: Target? = null
     private var preview: Target? = null
@@ -89,7 +90,16 @@ class GlFrameRenderer {
 
     /** Attaches or (with null) detaches the preview. Blocks until done, so the caller can release the surface. */
     fun setPreviewSurface(surface: Surface?, width: Int = 0, height: Int = 0) = runBlocking {
+        previewSource = surface
         preview = replace(preview, surface, width, height)
+    }
+
+    /**
+     * Detaches [surface] if it is still the preview. A new preview view may attach before the old one is destroyed,
+     * and the old one must not detach the new one.
+     */
+    fun detachPreviewSurface(surface: Surface) {
+        if (previewSource == surface) setPreviewSurface(null)
     }
 
     fun release() {

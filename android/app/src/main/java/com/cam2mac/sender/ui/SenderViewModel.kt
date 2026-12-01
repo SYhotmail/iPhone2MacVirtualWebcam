@@ -13,12 +13,16 @@ import com.cam2mac.sender.pairing.PairedMac
 import com.cam2mac.sender.pairing.PairingHello
 import com.cam2mac.sender.pairing.PairingInvitation
 import com.cam2mac.sender.pairing.PairingStore
+import com.cam2mac.sender.settings.SenderSettings
+import com.cam2mac.sender.settings.StreamSettings
 import com.cam2mac.sender.transport.FrameStreamClient
 import com.cam2mac.sender.transport.PinnedTrust
 import com.cam2mac.sender.transport.ReceiverDiscovery
 import com.cam2mac.sender.transport.StreamStatus
 import com.cam2mac.sender.video.GlFrameRenderer
+import com.cam2mac.sender.video.CameraFacing
 import com.cam2mac.sender.video.HevcEncoder
+import com.cam2mac.sender.video.StreamSize
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +34,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import tech.kwik.agent15.env.PlatformMapping
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicReference
 
 sealed interface PairingState {
@@ -47,12 +54,29 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private val store = PairingStore(application)
+    private val settingsStore = SenderSettings(application)
     private val discovery = ReceiverDiscovery(application)
     val renderer = GlFrameRenderer()
 
     val pairing: StateFlow<PairingState> = store.pairedMac
         .map { mac -> if (mac == null) PairingState.Unpaired else PairingState.Paired(mac) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, PairingState.Loading)
+
+    val settings: StateFlow<StreamSettings> = settingsStore.settings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StreamSettings())
+
+    /** The pairing-code scanner is open. */
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    /** A scanned code waiting for the user's "Pair" (like the iPhone app's confirmation). */
+    private val _invitationToConfirm = MutableStateFlow<PairingInvitation?>(null)
+    val invitationToConfirm: StateFlow<PairingInvitation?> = _invitationToConfirm.asStateFlow()
+
+    private val _isPreviewVisible = MutableStateFlow(true)
+    val isPreviewVisible: StateFlow<Boolean> = _isPreviewVisible.asStateFlow()
+
+    private var autoStartChecked = false
 
     private val _status = MutableStateFlow<StreamStatus>(StreamStatus.Idle)
     val status: StateFlow<StreamStatus> = _status.asStateFlow()
@@ -74,7 +98,28 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
     private var startJob: Job? = null
     private var statusJob: Job? = null
 
-    fun pair(invitation: PairingInvitation) {
+    fun beginPairingScan() {
+        // The scanner needs the camera, and a new pairing replaces the Mac being streamed to.
+        stop()
+        _isScanning.value = true
+    }
+
+    fun cancelPairingScan() {
+        _isScanning.value = false
+    }
+
+    fun onPairingCodeScanned(invitation: PairingInvitation) {
+        _isScanning.value = false
+        _invitationToConfirm.value = invitation
+    }
+
+    fun cancelPairingConfirmation() {
+        _invitationToConfirm.value = null
+    }
+
+    fun confirmPairing(invitation: PairingInvitation) {
+        _invitationToConfirm.value = null
+        _status.value = StreamStatus.Idle
         viewModelScope.launch {
             // Create the identity first, so a pairing saved below is never discarded by an identity reset.
             store.identity()
@@ -82,10 +127,56 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun forgetMac() {
+    fun unpair() {
         stop()
         _status.value = StreamStatus.Idle
         viewModelScope.launch { store.forgetMac() }
+    }
+
+    /** The primary button: pair when no Mac is paired, otherwise start or stop the stream. */
+    fun toggleStreaming() {
+        when {
+            pairing.value is PairingState.Unpaired -> beginPairingScan()
+            _isStreaming.value -> stop()
+            else -> start()
+        }
+    }
+
+    fun togglePreviewVisibility() {
+        _isPreviewVisible.value = !_isPreviewVisible.value
+    }
+
+    fun toggleCamera() = updateSettings {
+        it.copy(camera = if (it.camera == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT)
+    }
+
+    /** A new size needs a new encoder: a running stream restarts with it. */
+    fun setStreamSize(size: StreamSize) {
+        viewModelScope.launch {
+            settingsStore.update { it.copy(streamSize = size) }
+            if (_isStreaming.value) {
+                stop()
+                start()
+            }
+        }
+    }
+
+    fun setAutoStart(enabled: Boolean) = updateSettings { it.copy(autoStart = enabled) }
+    fun setManualHost(host: String) = updateSettings { it.copy(manualHost = host.trim()) }
+    fun setManualPort(port: String) = updateSettings { it.copy(manualPort = port.filter(Char::isDigit).take(5)) }
+
+    private fun updateSettings(transform: (StreamSettings) -> StreamSettings) {
+        viewModelScope.launch { settingsStore.update(transform) }
+    }
+
+    /** "Start streaming on app launch": once per launch, when a Mac is paired. */
+    fun checkAutoStart() {
+        if (autoStartChecked) return
+        autoStartChecked = true
+        viewModelScope.launch {
+            val paired = store.pairedMac.first() != null
+            if (paired && settingsStore.settings.first().autoStart) start()
+        }
     }
 
     /** The stream screen became visible or hidden (activity started or stopped). */
@@ -108,6 +199,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         startJob = viewModelScope.launch {
             val identity = store.identity()
             val mac = store.pairedMac.first()
+            val settings = settingsStore.settings.first()
             ensureActive()
             if (mac == null) {
                 _isStreaming.value = false
@@ -117,6 +209,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
 
             val encoder = try {
                 HevcEncoder(
+                    size = settings.streamSize,
                     onFrame = { frame -> client?.send(frame.data, frame.isKeyframe) },
                     onError = { error -> viewModelScope.launch { fail(error.message ?: "Video encoder failed") } },
                 )
@@ -128,7 +221,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
             renderer.setEncoderSurface(encoder.inputSurface, encoder.width, encoder.height)
 
             val client = FrameStreamClient(
-                candidates = { discovery.candidates(mac.serviceName) },
+                candidates = { candidates(mac.serviceName, settings) },
                 trust = PinnedTrust(mac.fingerprint),
                 hello = {
                     pendingToken.get()
@@ -169,6 +262,20 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         _status.value = StreamStatus.Idle
     }
 
+    /** The manual address when one is set (like the iPhone app's), otherwise the Mac found through Bonjour. */
+    private fun candidates(serviceName: String, settings: StreamSettings): Sequence<InetSocketAddress> {
+        if (settings.manualHost.isBlank()) return discovery.candidates(serviceName)
+        val port = settings.manualPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: DEFAULT_PORT
+        return sequence {
+            val address = try {
+                InetAddress.getByName(settings.manualHost)
+            } catch (error: IOException) {
+                throw IOException("Could not find ${settings.manualHost}", error)
+            }
+            yield(InetSocketAddress(address, port))
+        }
+    }
+
     private fun fail(reason: String) {
         stop()
         _status.value = StreamStatus.Failed(reason)
@@ -177,6 +284,11 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
     private fun deviceName(): String =
         Settings.Global.getString(getApplication<Application>().contentResolver, Settings.Global.DEVICE_NAME)
             ?: Build.MODEL
+
+    private companion object {
+        /** The Mac's QUIC listener port (`FrameStreamServer`). */
+        const val DEFAULT_PORT = 9999
+    }
 
     override fun onCleared() {
         stop()

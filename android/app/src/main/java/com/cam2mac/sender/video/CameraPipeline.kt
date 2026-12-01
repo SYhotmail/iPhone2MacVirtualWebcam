@@ -1,7 +1,6 @@
 package com.cam2mac.sender.video
 
 import android.content.Context
-import android.util.Size
 import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
@@ -12,8 +11,13 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 
-/** Feeds the front camera into [renderer]'s SurfaceTexture through a CameraX Preview use case. */
-class CameraPipeline(private val context: Context, private val renderer: GlFrameRenderer) {
+/** Feeds the [facing] camera into [renderer]'s SurfaceTexture through a CameraX Preview use case. */
+class CameraPipeline(
+    private val context: Context,
+    private val renderer: GlFrameRenderer,
+    private val facing: CameraFacing,
+    private val size: StreamSize,
+) {
     private var provider: ProcessCameraProvider? = null
     private var preview: Preview? = null
     /** Set by [unbind]; the provider future may complete after that, and must not bind then. */
@@ -31,7 +35,7 @@ class CameraPipeline(private val context: Context, private val renderer: GlFrame
                             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                             .setResolutionStrategy(
                                 ResolutionStrategy(
-                                    Size(1280, 960), // 4:3: the whole sensor; 16:9 crops its top and bottom.
+                                    size.cameraSize, // 4:3: the whole sensor; 16:9 crops its top and bottom.
                                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                                 )
                             )
@@ -48,14 +52,19 @@ class CameraPipeline(private val context: Context, private val renderer: GlFrame
                             // portrait, so nothing is left to rotate.
                             renderer.setTransform(rotationDegrees = 0, mirror = false)
                         } else {
-                            renderer.setTransform(info.rotationDegrees, mirror = true)
+                            // Mirror the front camera like a mirror (and the iPhone app); the back camera as is.
+                            renderer.setTransform(info.rotationDegrees, mirror = facing == CameraFacing.FRONT)
                         }
                     }
                     val surface = Surface(renderer.cameraTexture)
                     request.provideSurface(surface, renderer.executor) { surface.release() }
                 }
                 provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, preview)
+                val selector = when (facing) {
+                    CameraFacing.FRONT -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    CameraFacing.BACK -> CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                provider.bindToLifecycle(lifecycleOwner, selector, preview)
             } catch (error: Exception) {
                 onError(error)
             }
