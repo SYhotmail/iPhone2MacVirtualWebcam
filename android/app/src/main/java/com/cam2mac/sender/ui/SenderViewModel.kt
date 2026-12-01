@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import tech.kwik.agent15.env.PlatformMapping
 import java.util.concurrent.atomic.AtomicReference
 
 sealed interface PairingState {
@@ -34,6 +35,13 @@ sealed interface PairingState {
 }
 
 class SenderViewModel(application: Application) : AndroidViewModel(application) {
+    init {
+        // Kwik's TLS engine (agent15) uses JDK algorithm names unless told otherwise; Android calls RSASSA-PSS
+        // "SHA256withRSA/PSS", and the handshake fails without this. Global and idempotent; JVM tests keep the
+        // JDK names.
+        PlatformMapping.usePlatformMapping(PlatformMapping.Platform.Android)
+    }
+
     private val store = PairingStore(application)
     private val discovery = ReceiverDiscovery(application)
     val renderer = GlFrameRenderer()

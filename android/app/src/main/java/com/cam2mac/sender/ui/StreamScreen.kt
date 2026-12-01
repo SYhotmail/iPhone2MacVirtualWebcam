@@ -74,7 +74,7 @@ fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
                     })
                 }
             },
-            modifier = Modifier.weight(1f).aspectRatio(9f / 16f),
+            modifier = Modifier.weight(1f).aspectRatio(3f / 4f),
         )
 
         Text("Mac: ${mac.serviceName}", style = MaterialTheme.typography.titleMedium)

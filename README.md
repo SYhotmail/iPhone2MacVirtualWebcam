@@ -222,7 +222,7 @@ If you change Transport networking code, rebuild both the iPhone app and the Mac
 
 - Pairing uses the same QR code and `PairingHello`. Kwik has no custom trust manager hook, so the app checks the Mac certificate's SHA-256 pin right after the QUIC handshake and sends nothing secret before it matches.
 - It finds the Mac through Bonjour `_cam2mac._udp` by the QR code's service name, so the phone and the Mac must share a Wi-Fi network (no AWDL).
-- Video is HEVC from the hardware encoder (720x1280, 30 fps), split into QUIC datagrams with the 10-byte `VideoDatagram` header, at most 1,200 bytes each. Phones without an HEVC encoder are not supported.
+- Video is HEVC from the hardware encoder (720x960 portrait, the camera's full 4:3 view, 30 fps), split into QUIC datagrams with the 10-byte `VideoDatagram` header, at most 1,200 bytes each. Phones without an HEVC encoder are not supported.
 
 Build and test with JDK 17 and the Android SDK (API 36):
 

@@ -28,10 +28,10 @@ class CameraPipeline(private val context: Context, private val renderer: GlFrame
                 val preview = Preview.Builder()
                     .setResolutionSelector(
                         ResolutionSelector.Builder()
-                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                             .setResolutionStrategy(
                                 ResolutionStrategy(
-                                    Size(1280, 720),
+                                    Size(1280, 960), // 4:3: the whole sensor; 16:9 crops its top and bottom.
                                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                                 )
                             )
@@ -42,7 +42,14 @@ class CameraPipeline(private val context: Context, private val renderer: GlFrame
                 preview.setSurfaceProvider(renderer.executor) { request ->
                     renderer.setCameraInput(request.resolution.width, request.resolution.height)
                     request.setTransformationInfoListener(renderer.executor) { info ->
-                        renderer.setRotation(info.rotationDegrees)
+                        if (info.hasCameraTransform()) {
+                            // The camera wrote its orientation into the SurfaceTexture transform: frames come out
+                            // upright for portrait, and mirrored for the front camera. The activity is locked to
+                            // portrait, so nothing is left to rotate.
+                            renderer.setTransform(rotationDegrees = 0, mirror = false)
+                        } else {
+                            renderer.setTransform(info.rotationDegrees, mirror = true)
+                        }
                     }
                     val surface = Surface(renderer.cameraTexture)
                     request.provideSurface(surface, renderer.executor) { surface.release() }

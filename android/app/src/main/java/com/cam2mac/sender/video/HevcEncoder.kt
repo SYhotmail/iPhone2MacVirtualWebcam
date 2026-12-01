@@ -67,14 +67,14 @@ class HevcUnsupportedException : IllegalStateException("This phone has no HEVC (
 
 /**
  * Hardware HEVC encoder fed through an input [Surface], configured like the iPhone's `VideoEncoder`:
- * portrait 720x1280 at 30 fps, a keyframe every second, no B-frames, real-time priority.
+ * portrait 720x960 (3:4, the camera's full 4:3 view upright) at 30 fps, a keyframe every second, no B-frames, real-time priority.
  */
 class HevcEncoder(
     private val onFrame: (EncodedFrame) -> Unit,
     private val onError: (Exception) -> Unit,
 ) {
     val width = 720
-    val height = 1280
+    val height = 960
 
     /** Runs the codec callbacks and [release], so a callback never touches a stopped codec. */
     private val thread = HandlerThread("HevcEncoder").apply { start() }
@@ -92,6 +92,9 @@ class HevcEncoder(
             setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            // Android 10's ACodec rejects a profile without a level (configure fails with -38 / 0x80001001).
+            // Level 3.1 covers 720x960 at 30 fps.
+            setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31)
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setInteger(MediaFormat.KEY_LATENCY, 1)
@@ -163,7 +166,7 @@ class HevcEncoder(
     }
 
     private companion object {
-        /** `VideoEncoder.targetBitRate` for 720x1280 on the iPhone. */
+        /** `VideoEncoder.targetBitRate` for 720x1280 on the iPhone; 720x960 has fewer pixels, so it is ample. */
         const val BIT_RATE = 2_800_000
         const val FRAME_RATE = 30
     }
