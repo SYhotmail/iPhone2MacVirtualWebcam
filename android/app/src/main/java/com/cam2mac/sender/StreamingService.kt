@@ -44,7 +44,7 @@ class StreamingService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.streaming_title))
             .setContentText(getString(R.string.streaming_text))
             .setContentIntent(openApp)
