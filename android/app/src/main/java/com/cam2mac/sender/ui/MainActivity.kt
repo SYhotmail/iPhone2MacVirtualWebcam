@@ -1,6 +1,10 @@
 package com.cam2mac.sender.ui
 
 import android.Manifest
+import android.app.PictureInPictureParams
+import android.content.res.Configuration
+import android.os.Build
+import android.util.Rational
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -32,27 +36,55 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: SenderViewModel by viewModels()
+    private var inPictureInPicture by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Android 12+: go to picture-in-picture by itself when the user leaves while streaming.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            lifecycleScope.launch {
+                viewModel.isStreaming.collect { setPictureInPictureParams(pictureInPictureParams(it)) }
+            }
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(Modifier.fillMaxSize()) {
-                    Box(Modifier.safeDrawingPadding()) {
-                        SenderApp(viewModel)
+                    Box(if (inPictureInPicture) Modifier else Modifier.safeDrawingPadding()) {
+                        SenderApp(viewModel, inPictureInPicture)
                     }
                 }
             }
         }
     }
+
+    /** Before Android 12, leaving the app (Home, Recents) while streaming opens picture-in-picture here. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && viewModel.isStreaming.value) {
+            runCatching { enterPictureInPictureMode(pictureInPictureParams(autoEnter = false)) }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPictureInPicture = isInPictureInPictureMode
+    }
+
+    private fun pictureInPictureParams(autoEnter: Boolean): PictureInPictureParams =
+        PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(3, 4)) // The preview's aspect ratio.
+            .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setAutoEnterEnabled(autoEnter) }
+            .build()
 }
 
 @Composable
-fun SenderApp(viewModel: SenderViewModel) {
+fun SenderApp(viewModel: SenderViewModel, inPictureInPicture: Boolean = false) {
     val context = LocalContext.current
     var hasCamera by remember {
         mutableStateOf(
@@ -80,6 +112,6 @@ fun SenderApp(viewModel: SenderViewModel) {
     when (val state = pairing) {
         PairingState.Loading -> Unit
         PairingState.Unpaired -> PairScreen(onInvitation = viewModel::pair)
-        is PairingState.Paired -> StreamScreen(viewModel, state.mac)
+        is PairingState.Paired -> StreamScreen(viewModel, state.mac, inPictureInPicture)
     }
 }

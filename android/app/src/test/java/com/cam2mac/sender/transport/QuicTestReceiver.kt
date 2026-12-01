@@ -19,14 +19,23 @@ class QuicTestReceiver(identity: TestIdentity = TestIdentity()) : AutoCloseable 
     class Peer(val connection: QuicConnection) {
         val streams = LinkedBlockingQueue<QuicStream>()
         val datagrams = LinkedBlockingQueue<ByteArray>()
+        @Volatile private var control: QuicStream? = null
 
-        /** The control stream: the first stream the client opens. */
-        fun control(): QuicStream = checkNotNull(streams.poll(5, TimeUnit.SECONDS)) { "No control stream" }
+        /** The control stream: the first stream the client opened. Set for peers returned by [accept]. */
+        fun control(): QuicStream = checkNotNull(control) { "No control stream" }
+
+        internal fun opened(stream: QuicStream): Boolean {
+            streams.put(stream)
+            if (control != null) return false
+            control = stream
+            return true
+        }
     }
 
     private val socket = DatagramSocket(0, InetAddress.getLoopbackAddress())
     val address = InetSocketAddress(InetAddress.getLoopbackAddress(), socket.localPort)
     val peers = LinkedBlockingQueue<Peer>()
+    private val controlPeers = LinkedBlockingQueue<Peer>()
 
     private val connector = ServerConnector.builder()
         .withPort(socket.localPort) // Required even with a socket; the socket wins.
@@ -51,7 +60,7 @@ class QuicTestReceiver(identity: TestIdentity = TestIdentity()) : AutoCloseable 
                     peers.put(peer)
                     return object : ApplicationProtocolConnection {
                         override fun acceptPeerInitiatedStream(stream: QuicStream) {
-                            peer.streams.put(stream)
+                            if (peer.opened(stream)) controlPeers.put(peer)
                         }
                     }
                 }
@@ -62,7 +71,14 @@ class QuicTestReceiver(identity: TestIdentity = TestIdentity()) : AutoCloseable 
             start()
         }
 
-    fun accept(): Peer = checkNotNull(peers.poll(10, TimeUnit.SECONDS)) { "No connection" }
+    /**
+     * The next connection that opened its control stream. A client may abandon a connection before that (a
+     * handshake that timed out on its side, then a retry), so this skips connections that never open one.
+     */
+    fun accept(): Peer = checkNotNull(controlPeers.poll(10, TimeUnit.SECONDS)) { "No connection opened a control stream" }
+
+    /** The next connection, whether or not it opens a stream. */
+    fun acceptConnection(): Peer = checkNotNull(peers.poll(10, TimeUnit.SECONDS)) { "No connection" }
 
     override fun close() {
         connector.close()

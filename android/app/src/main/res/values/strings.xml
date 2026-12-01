@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Cam2Mac</string>
+    <string name="streaming_channel">Streaming</string>
+    <string name="streaming_title">Streaming to your Mac</string>
+    <string name="streaming_text">The front camera keeps streaming while Cam2Mac is in the background. Tap to open.</string>
 </resources>

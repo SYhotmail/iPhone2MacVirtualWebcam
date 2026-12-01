@@ -13,6 +13,8 @@ junit = "4.13.2"
 bouncycastle = "1.81"
 # Pinned: OrderedDatagramSender relies on Kwik send-queue internals; recheck them before upgrading.
 kwik = "0.10.3"
+# Kwik 0.10.3's TLS engine; declared to call PlatformMapping. Keep in step with Kwik.
+agent15 = "3.1"
 
 [libraries]
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
@@ -31,6 +33,7 @@ kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serializa
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 junit = { module = "junit:junit", version.ref = "junit" }
 kwik = { module = "tech.kwik:kwik", version.ref = "kwik" }
+agent15 = { module = "tech.kwik:agent15", version.ref = "agent15" }
 bouncycastle-pkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncycastle" }
 
 [plugins]

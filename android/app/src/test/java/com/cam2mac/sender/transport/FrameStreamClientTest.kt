@@ -231,7 +231,7 @@ class FrameStreamClientTest {
         }
         assertTrue(status.toString(), (status as StreamStatus.Retrying).reason.contains("not the paired one"))
         // The secret never reaches a Mac that failed the pin.
-        val peer = receiver.accept()
+        val peer = receiver.acceptConnection()
         assertNull(peer.streams.poll(500, TimeUnit.MILLISECONDS))
     }
 
@@ -240,7 +240,7 @@ class FrameStreamClientTest {
         QuicTestReceiver(TestIdentity()).use { impostor ->
             makeClient(candidates = { sequenceOf(impostor.address, receiver.address) }).start()
             assertEquals("hello", receiver.accept().control().readHello()["type"]?.jsonPrimitive?.content)
-            assertNull(impostor.accept().streams.poll(100, TimeUnit.MILLISECONDS))
+            assertNull(impostor.acceptConnection().streams.poll(100, TimeUnit.MILLISECONDS))
         }
     }
 }

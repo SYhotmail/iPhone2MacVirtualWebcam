@@ -50,6 +50,7 @@ class GlFrameRenderer {
     private var cameraWidth = 0
     private var cameraHeight = 0
     private var rotationDegrees = 0
+    private var mirror = true
     private var released = false
     private var encoder: Target? = null
     private var preview: Target? = null
@@ -70,9 +71,15 @@ class GlFrameRenderer {
         }
     }
 
-    /** The clockwise rotation that makes camera buffers upright. */
-    fun setRotation(rotationDegrees: Int) {
-        runOnGlThread { this.rotationDegrees = rotationDegrees }
+    /**
+     * How to orient camera buffers: the clockwise rotation that makes them upright, and whether to mirror them.
+     * Both are left to the SurfaceTexture transform when the camera already wrote its orientation into it.
+     */
+    fun setTransform(rotationDegrees: Int, mirror: Boolean) {
+        runOnGlThread {
+            this.rotationDegrees = rotationDegrees
+            this.mirror = mirror
+        }
     }
 
     /** Attaches or (with null) detaches the encoder input. Blocks until done, so the caller can release the surface. */
@@ -199,7 +206,7 @@ class GlFrameRenderer {
         EGL14.eglMakeCurrent(display, target.surface, target.surface, context)
         GLES20.glViewport(0, 0, target.width, target.height)
         orientationMatrix(
-            orientMatrix, rotationDegrees, cameraWidth, cameraHeight, target.width.toFloat() / target.height
+            orientMatrix, rotationDegrees, mirror, cameraWidth, cameraHeight, target.width.toFloat() / target.height
         )
         Matrix.multiplyMM(texMatrix, 0, stMatrix, 0, orientMatrix, 0)
 
@@ -225,6 +232,7 @@ class GlFrameRenderer {
         fun orientationMatrix(
             out: FloatArray,
             rotationDegrees: Int,
+            mirror: Boolean,
             bufferWidth: Int,
             bufferHeight: Int,
             outputAspect: Float,
@@ -242,9 +250,10 @@ class GlFrameRenderer {
             val scaleX = if (contentAspect > outputAspect) outputAspect / contentAspect else 1f
             val scaleY = if (contentAspect > outputAspect) 1f else contentAspect / outputAspect
             // b = rotateCounterClockwise(mirror(u) scaled about the center)
-            val a11 = -c * scaleX
+            val mx = if (mirror) -1f else 1f
+            val a11 = mx * c * scaleX
             val a12 = -s * scaleY
-            val a21 = -s * scaleX
+            val a21 = mx * s * scaleX
             val a22 = c * scaleY
             out.fill(0f)
             out[0] = a11

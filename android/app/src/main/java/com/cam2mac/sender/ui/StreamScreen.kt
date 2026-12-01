@@ -1,6 +1,11 @@
 package com.cam2mac.sender.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.view.SurfaceHolder
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,25 +31,49 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cam2mac.sender.pairing.PairedMac
 import com.cam2mac.sender.transport.StreamStatus
 import com.cam2mac.sender.video.CameraPipeline
 
-/** Front-camera preview with Start/Stop streaming to the paired Mac. */
+/**
+ * Front-camera preview with Start/Stop streaming to the paired Mac. In picture-in-picture only the preview shows.
+ */
 @Composable
-fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
+fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac, inPictureInPicture: Boolean = false) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val status by viewModel.status.collectAsStateWithLifecycle()
     val isStreaming by viewModel.isStreaming.collectAsStateWithLifecycle()
     var cameraError by remember { mutableStateOf<String?>(null) }
 
+    // The camera follows the view model's lifecycle, which outlives a stopped activity while streaming.
     DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            viewModel.setScreenVisible(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         val pipeline = CameraPipeline(context, viewModel.renderer)
-        pipeline.bind(lifecycleOwner) { cameraError = it.message ?: "Could not open the front camera" }
-        onDispose { pipeline.unbind() }
+        pipeline.bind(viewModel.cameraLifecycle) { cameraError = it.message ?: "Could not open the front camera" }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.setScreenVisible(false)
+            pipeline.unbind()
+        }
+    }
+
+    // Shows the streaming notification on Android 13+; streaming works without it.
+    val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        viewModel.start()
+    }
+    fun start() {
+        val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        if (needsPermission) requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) else viewModel.start()
     }
 
     val view = LocalView.current
@@ -54,7 +83,7 @@ fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
     }
 
     Column(
-        Modifier.fillMaxSize().padding(16.dp),
+        Modifier.fillMaxSize().padding(if (inPictureInPicture) 0.dp else 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -74,15 +103,16 @@ fun StreamScreen(viewModel: SenderViewModel, mac: PairedMac) {
                     })
                 }
             },
-            modifier = Modifier.weight(1f).aspectRatio(9f / 16f),
+            modifier = if (inPictureInPicture) Modifier.fillMaxSize() else Modifier.weight(1f).aspectRatio(3f / 4f),
         )
+        if (inPictureInPicture) return@Column
 
         Text("Mac: ${mac.serviceName}", style = MaterialTheme.typography.titleMedium)
         Text(cameraError ?: status.description(), textAlign = TextAlign.Center)
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
-                onClick = { if (isStreaming) viewModel.stop() else viewModel.start() },
+                onClick = { if (isStreaming) viewModel.stop() else start() },
                 modifier = Modifier.weight(1f),
             ) {
                 Text(if (isStreaming) "Stop" else "Start")

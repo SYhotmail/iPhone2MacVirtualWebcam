@@ -4,7 +4,11 @@ import android.app.Application
 import android.os.Build
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.viewModelScope
+import com.cam2mac.sender.StreamingService
 import com.cam2mac.sender.pairing.PairedMac
 import com.cam2mac.sender.pairing.PairingHello
 import com.cam2mac.sender.pairing.PairingInvitation
@@ -25,6 +29,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import tech.kwik.agent15.env.PlatformMapping
 import java.util.concurrent.atomic.AtomicReference
 
 sealed interface PairingState {
@@ -34,6 +39,13 @@ sealed interface PairingState {
 }
 
 class SenderViewModel(application: Application) : AndroidViewModel(application) {
+    init {
+        // Kwik's TLS engine (agent15) uses JDK algorithm names unless told otherwise; Android calls RSASSA-PSS
+        // "SHA256withRSA/PSS", and the handshake fails without this. Global and idempotent; JVM tests keep the
+        // JDK names.
+        PlatformMapping.usePlatformMapping(PlatformMapping.Platform.Android)
+    }
+
     private val store = PairingStore(application)
     private val discovery = ReceiverDiscovery(application)
     val renderer = GlFrameRenderer()
@@ -47,6 +59,15 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _isStreaming = MutableStateFlow(false)
     val isStreaming: StateFlow<Boolean> = _isStreaming.asStateFlow()
+
+    /**
+     * The camera's lifecycle: started while the stream screen is visible or a stream is running, so streaming goes
+     * on in the background (with [StreamingService] in the foreground). Only touched on the main thread.
+     */
+    val cameraLifecycle: LifecycleOwner = object : LifecycleOwner {
+        override val lifecycle = LifecycleRegistry(this)
+    }
+    private var screenVisible = false
 
     @Volatile private var client: FrameStreamClient? = null
     private var encoder: HevcEncoder? = null
@@ -67,9 +88,22 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { store.forgetMac() }
     }
 
+    /** The stream screen became visible or hidden (activity started or stopped). */
+    fun setScreenVisible(visible: Boolean) {
+        screenVisible = visible
+        updateCameraLifecycle()
+    }
+
+    private fun updateCameraLifecycle() {
+        (cameraLifecycle.lifecycle as LifecycleRegistry).currentState =
+            if (screenVisible || _isStreaming.value) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
+    }
+
     fun start() {
         if (_isStreaming.value) return
         _isStreaming.value = true
+        updateCameraLifecycle()
+        StreamingService.start(getApplication())
         // stop() cancels this job, so a Stop during these suspensions never leaves a second pipeline behind.
         startJob = viewModelScope.launch {
             val identity = store.identity()
@@ -121,6 +155,8 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stop() {
         _isStreaming.value = false
+        updateCameraLifecycle()
+        StreamingService.stop(getApplication())
         startJob?.cancel()
         startJob = null
         statusJob?.cancel()
@@ -144,6 +180,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         stop()
+        (cameraLifecycle.lifecycle as LifecycleRegistry).currentState = Lifecycle.State.DESTROYED
         renderer.release()
     }
 }
