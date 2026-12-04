@@ -4,7 +4,7 @@ Use an iPhone front camera as a virtual webcam on a Mac over your local network.
 
 The project contains:
 
-- `Cam2Camera`: the iPhone app that captures the front camera, shows a live preview, encodes the stream, and sends it to your Mac over QUIC with a pinned server certificate
+- `Cam2Camera`: the iPhone app that captures the front camera, shows a live preview, and streams it to your Mac over WebRTC, paired and signaled over QUIC with a pinned server certificate
 - `Cam2Camera`: the macOS app that receives and previews the stream, terminates the TLS session, installs the virtual camera system extension, and pushes decoded frames into the virtual camera sink stream
 - `VirtualCameraExtension`: the macOS system extension that exposes the virtual camera to apps like Zoom and bridges the sink stream to the source stream apps actually read from
 
@@ -26,7 +26,7 @@ The virtual camera uses two CoreMediaIO streams:
 
 In other words:
 
-1. iPhone captures and sends HEVC (H.265) over a certificate-secured QUIC session on the LAN
+1. iPhone captures and sends H.264 video over WebRTC on the LAN, set up through a certificate-secured QUIC session
 2. `Cam2Camera` receives and decodes the frames
 3. `Cam2Camera` writes those frames into the virtual camera sink stream
 4. `VirtualCameraExtension` forwards them to the source stream
@@ -202,10 +202,10 @@ The stream transport is configured as:
 - certificate-based TLS with a per-Mac self-signed P-256 identity, created on first launch and kept in the Mac's Keychain
 - client-side pinning of that certificate's SHA-256 fingerprint, learned from the pairing QR code
 - a private ALPN: `camera-lan-stream`
-- a `PairingHello` handshake as the first packet; the Mac accepts frames only from paired iPhones
-- video frames sent as QUIC datagrams, so a late or lost frame is skipped instead of holding up the frames behind it; the Mac asks the iPhone for a keyframe to recover
+- a `PairingHello` handshake as the first packet; the Mac talks only to paired phones
+- video over WebRTC (H.264, DTLS-SRTP), signaled over the paired QUIC stream, so the WebRTC session is tied to the pinned Mac; LAN only, with no STUN or TURN servers
 
-The Android sender speaks the same QUIC protocol (through the Kwik library), so the Mac has a single listener for both phones. One phone streams at a time.
+The Android sender speaks the same protocol (QUIC through the Kwik library, video through WebRTC), so the Mac has a single listener for both phones. One phone streams at a time.
 
 The current defaults live in:
 
@@ -218,11 +218,11 @@ If you change Transport networking code, rebuild both the iPhone app and the Mac
 
 ## Android Sender
 
-`android/` holds a native Android sender (Kotlin, Jetpack Compose, Android 10+). It speaks the iPhone protocol: QUIC with datagrams through [Kwik](https://github.com/ptrd/kwik), a pure-Java QUIC library, since Android has no QUIC datagram API of its own.
+`android/` holds a native Android sender (Kotlin, Jetpack Compose, Android 10+). It speaks the iPhone protocol: the QUIC control stream through [Kwik](https://github.com/ptrd/kwik), a pure-Java QUIC library, and video through WebRTC (`io.github.webrtc-sdk:android`).
 
 - Pairing uses the same QR code and `PairingHello`. Kwik has no custom trust manager hook, so the app checks the Mac certificate's SHA-256 pin right after the QUIC handshake and sends nothing secret before it matches.
 - It finds the Mac through Bonjour `_cam2mac._udp` by the QR code's service name, so the phone and the Mac must share a Wi-Fi network (no AWDL).
-- Video is HEVC from the hardware encoder (720x960 portrait, the camera's full 4:3 view, 30 fps), split into QUIC datagrams with the 10-byte `VideoDatagram` header, at most 1,200 bytes each. Phones without an HEVC encoder are not supported.
+- Video is H.264 over WebRTC (720x960 portrait by default, the camera's full 4:3 view).
 - The screen mirrors the iPhone app: camera (front/back), preview toggle, resolution (480x640, 720x960, 1080x1440), pairing card with a manual address, and "Start streaming on app launch".
 - Streaming continues when you leave the app: the preview shrinks to a picture-in-picture window, and a notification shows while it runs. Stop it from the app.
 

@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.SerializationException
 import tech.kwik.core.QuicClientConnection
 import tech.kwik.core.QuicStream
-import tech.kwik.core.impl.QuicConnectionImpl
 import java.io.EOFException
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -20,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 sealed interface StreamStatus {
     data object Idle : StreamStatus
     data object Connecting : StreamStatus
+    /** Authenticated: the control stream carries WebRTC signaling (and media flows over WebRTC). */
     data object Streaming : StreamStatus
     /** Lost or could not reach the Mac; trying again. */
     data class Retrying(val reason: String) : StreamStatus
@@ -28,12 +28,12 @@ sealed interface StreamStatus {
 }
 
 /**
- * Streams HEVC access units to the Mac like the iPhone app does: one QUIC connection (ALPN `camera-lan-stream`)
- * with a bidirectional stream for pairing and control messages (`FramePacket` framing) and QUIC datagrams
- * (RFC 9221) for video, split with [VideoDatagram].
+ * The paired control channel to the Mac, like the iPhone app's: one QUIC connection (ALPN `camera-lan-stream`)
+ * with a bidirectional stream for the pairing hello and then [ControlMessage]s (`FramePacket` framing). Video
+ * itself goes over WebRTC, signaled through this stream.
  *
  * One connection loop runs on its own thread: resolve, connect, check the certificate pin, send the hello, then
- * read control packets until the connection ends. Video is sent from the caller's thread by [send]. Lost
+ * read control messages until the connection ends, pinging every second so the Mac keeps the session. Lost
  * connections are retried with backoff. Single use: create a new client after [close].
  */
 class FrameStreamClient(
@@ -47,11 +47,9 @@ class FrameStreamClient(
     private val hello: () -> PairingHello,
     /** The Mac accepted [hello]. */
     private val onAccepted: (PairingHello) -> Unit,
-    /** The Mac needs a keyframe (after a loss, or because streaming just started). Called from client threads. */
-    private val onKeyframeRequest: () -> Unit,
+    /** A message from the Mac (pings excluded). Called on the connection thread. */
+    private val onControlMessage: (ControlMessage) -> Unit,
     private val connectTimeoutMillis: Long = 5_000,
-    /** See [SendBacklog]; tests raise it to isolate other behavior. */
-    private val backlogLimitBytes: Long = SendBacklog.DEFAULT_LIMIT_BYTES,
 ) {
     private val _status = MutableStateFlow<StreamStatus>(StreamStatus.Idle)
     val status: StateFlow<StreamStatus> = _status.asStateFlow()
@@ -59,8 +57,8 @@ class FrameStreamClient(
     @Volatile private var running = false
     /** The current connection; other threads only call its non-blocking `close()`. */
     @Volatile private var connection: QuicClientConnection? = null
-    /** Set while authenticated; [send] writes datagrams to it. */
-    @Volatile private var video: VideoSender? = null
+    /** Set while authenticated; [send] writes to it. */
+    @Volatile private var control: ControlWriter? = null
     private var thread: Thread? = null
 
     fun start() {
@@ -72,19 +70,20 @@ class FrameStreamClient(
     /** Safe on the main thread: Kwik's `close()` only queues a CONNECTION_CLOSE for its sender thread. */
     fun close() {
         running = false
-        video = null
+        control = null
         runCatching { connection?.close() }
         thread?.interrupt()
         _status.value = StreamStatus.Idle
     }
 
-    /**
-     * Sends one access unit as datagrams. Frames are dropped while not connected, after (re)connecting until the
-     * first keyframe (the Mac can't decode deltas without it), and while Kwik's send queue is backed up
-     * ([SendBacklog], which then requests a keyframe through `onKeyframeRequest`).
-     */
-    fun send(frame: ByteArray, isKeyframe: Boolean) {
-        video?.send(frame, isKeyframe)
+    /** Sends [message] to the Mac; dropped while not authenticated. Safe from any thread. */
+    fun send(message: ControlMessage) {
+        control?.write(message)
+    }
+
+    /** Drops the current connection; the loop connects again (after a WebRTC failure, say). */
+    fun reconnect() {
+        runCatching { connection?.close() }
     }
 
     private fun runConnectionLoop() {
@@ -98,7 +97,7 @@ class FrameStreamClient(
                     attempt = 0
                     stream(quic, control)
                 } finally {
-                    video = null
+                    control = null
                     quic.close()
                 }
             } catch (error: RejectedException) {
@@ -160,7 +159,6 @@ class FrameStreamClient(
             .host(address.address.hostAddress)
             .port(address.port)
             .applicationProtocol(APPLICATION_PROTOCOL)
-            .enableDatagramExtension()
             // Kwik has no hook for a custom trust manager, so the certificate is pinned right after the handshake
             // instead (below). This is safe: the pin compares the whole leaf certificate, whose key signed the
             // handshake (TLS 1.3 CertificateVerify, which Kwik verifies even without a certificate check), and
@@ -227,55 +225,38 @@ class FrameStreamClient(
         }
     }
 
-    /** Reads control packets until the connection ends; video goes out through [send] meanwhile. */
-    private fun stream(quic: QuicClientConnection, control: QuicStream) {
-        video = VideoSender(quic, SendBacklog(backlogLimitBytes, quic.stats.bytesSent()), onKeyframeRequest)
+    /** Reads control messages until the connection ends, pinging the Mac meanwhile. */
+    private fun stream(quic: QuicClientConnection, stream: QuicStream) {
+        val writer = ControlWriter(stream)
+        val keepalive = Executors.newSingleThreadScheduledExecutor { Thread(it, "FrameStreamClient-keepalive").apply { isDaemon = true } }
+        control = writer
         _status.value = StreamStatus.Streaming
-        // The Mac drops connections that send no frame for 2 s, and it needs parameter sets first.
-        onKeyframeRequest()
         try {
+            // The Mac closes authenticated connections that are silent for 5 s.
+            keepalive.scheduleWithFixedDelay({ writer.write(ControlMessage.Ping) }, 0, KEEPALIVE_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)
             while (running) {
-                val packet = FramePacket.read(control.inputStream, MAXIMUM_CONTROL_PACKET_BYTES)
-                if (packet.size == 1 && packet[0] == KEYFRAME_REQUEST) onKeyframeRequest()
+                val message = ControlMessage.decode(FramePacket.read(stream.inputStream, ControlMessage.MAXIMUM_ENCODED_SIZE))
+                if (message != null && message != ControlMessage.Ping) onControlMessage(message)
             }
         } catch (error: IOException) {
             if (!running) return
             throw if (error is EOFException) IOException("The Mac closed the connection") else error
+        } finally {
+            control = null
+            keepalive.shutdownNow()
         }
     }
 
-    /** Video for one connection: frame IDs start at 0, and the first frame sent is a keyframe. */
-    private class VideoSender(
-        quic: QuicClientConnection,
-        private val backlog: SendBacklog,
-        private val onKeyframeRequest: () -> Unit,
-    ) {
-        /** Kwik's builder always returns `QuicClientConnectionImpl`; [OrderedDatagramSender] needs its send API. */
-        private val quic = quic as QuicConnectionImpl
-        private val datagrams = OrderedDatagramSender(this.quic)
-        private var nextFrameID = 0
-
+    /** Serializes writes from the keepalive thread and the caller's threads. */
+    private class ControlWriter(private val stream: QuicStream) {
         @Synchronized
-        fun send(frame: ByteArray, isKeyframe: Boolean) {
-            if (!quic.canSendDatagram()) return
-            // maxDatagramDataSize() doesn't subtract the 16-byte AEAD tag; a datagram that doesn't fit is
-            // silently never sent.
-            val maximumSize = minOf(quic.maxDatagramDataSize() - AEAD_TAG_BYTES, VideoDatagram.MAXIMUM_DATAGRAM_SIZE)
-            val chunks = VideoDatagram.chunks(frame, nextFrameID, isKeyframe, maximumSize)
-            if (chunks.isEmpty()) return
-            when (backlog.decide(chunks.sumOf { it.size }, isKeyframe, quic.stats.bytesSent())) {
-                SendBacklog.Decision.DROP -> return
-                SendBacklog.Decision.DROP_AND_REQUEST_KEYFRAME -> {
-                    onKeyframeRequest()
-                    return
-                }
-                SendBacklog.Decision.SEND -> Unit
-            }
-            nextFrameID++ // Wraps like the Mac's UInt32 frame IDs.
+        fun write(message: ControlMessage) {
             try {
-                chunks.forEach(datagrams::send)
-            } catch (_: RuntimeException) {
+                FramePacket.write(stream.outputStream, message.encode())
+                stream.outputStream.flush()
+            } catch (_: IOException) {
                 // The connection is closing; the connection loop reports it.
+            } catch (_: RuntimeException) {
             }
         }
     }
@@ -284,10 +265,10 @@ class FrameStreamClient(
 
     private companion object {
         const val APPLICATION_PROTOCOL = "camera-lan-stream"
-        const val KEYFRAME_REQUEST: Byte = 0x01
         const val MAXIMUM_CONTROL_PACKET_BYTES = 4096
-        const val AEAD_TAG_BYTES = 16
-        /** Notices a Mac that vanished; video keeps the connection busy, so this never fires while streaming. */
+        /** `FrameStreamClient.keepaliveInterval` on the iPhone. */
+        const val KEEPALIVE_INTERVAL_MILLIS = 1_000L
+        /** Notices a Mac that vanished; pings keep the connection busy, so this never fires while connected. */
         const val IDLE_TIMEOUT_MILLIS = 5_000L
         /** `FrameStreamServer` sends this while it has no hello authorizer yet. */
         const val NOT_ACCEPTING_REASON = "Receiver is not accepting connections"

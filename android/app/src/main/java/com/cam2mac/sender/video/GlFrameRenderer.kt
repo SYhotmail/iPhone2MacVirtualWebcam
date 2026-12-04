@@ -23,7 +23,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Draws camera frames from a [SurfaceTexture] into the encoder's input surface and an on-screen preview.
+ * Draws camera frames from a [SurfaceTexture] into the encoder's input surface (WebRTC's) and an on-screen preview.
  * Each frame is rotated upright for portrait, horizontally mirrored like the iPhone sender, and center-cropped to
  * each target's aspect ratio. All GL work runs on one thread.
  */

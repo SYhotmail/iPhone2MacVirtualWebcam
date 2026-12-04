@@ -9,37 +9,37 @@ This file gives coding agents a fast, practical orientation for this repository.
 Main pieces:
 
 - `FrontCameraContinuation/FrontCameraContinuation`: iPhone sender app
-- `android/`: Android sender app (Kotlin, Jetpack Compose), streams over QUIC via Kwik
+- `android/`: Android sender app (Kotlin, Jetpack Compose); control over QUIC via Kwik, video over WebRTC
 - `FrontCameraContinuation/TCPServer`: macOS receiver app
 - `FrontCameraContinuation/VirtualCameraExtension`: CoreMediaIO virtual camera extension
-- `Transport`: shared networking/transport package
-- `H264`: shared HEVC codec helpers (`VideoEncoder`, `VideoDecoder`; the package keeps its old name)
+- `Transport`: shared networking/transport package (pairing and the QUIC control channel)
+- `Media`: shared WebRTC package (`MediaSender` on the iPhone, `MediaReceiver` on the Mac), built on LiveKit's `webrtc-xcframework`
 
 ## Current Transport Design
 
-The project currently uses:
+Two layers:
 
-- `QUIC` over `Network.framework`
-- certificate-based TLS
-- a private ALPN: `camera-lan-stream`
-- one QUIC connection ("tunnel") per session, modeled as an `NWConnectionGroup` with `NWMultiplexGroup`:
-  - one bidirectional stream for pairing and control messages (`FramePacket` framing)
-  - one QUIC datagram flow (RFC 9221) for video frames
+- **Control channel:** `QUIC` over `Network.framework`, certificate-based TLS, private ALPN `camera-lan-stream`. One QUIC connection ("tunnel") per session, modeled as an `NWConnectionGroup` with `NWMultiplexGroup`, with one bidirectional stream carrying the pairing hello/reply and then JSON `ControlMessage`s (`FramePacket` framing).
+- **Media:** WebRTC (libwebrtc M150: LiveKit `webrtc-xcframework` on Apple, `io.github.webrtc-sdk:android` on Android). The phone offers a send-only H.264 video track; the Mac answers. Offer, answer and ICE candidates travel as `ControlMessage`s over the paired control stream, so the DTLS fingerprints in the SDP are only ever exchanged with the pinned Mac.
 
 Important implications:
 
 - Do not switch ALPN to `h2` or `h3` unless the app actually implements HTTP/2 or HTTP/3.
 - The sender/receiver protocol is custom, not HTTP-based.
-- Video is intentionally lossy: late or lost frames are dropped, never retransmitted. After a loss the receiver skips frames until the next keyframe and asks for one over the stream (`StreamControlMessage.keyframeRequest`, rate-limited to every 500 ms). The encoder also sends a keyframe every second.
-- Each frame is split into datagrams with a 10-byte header (`VideoDatagram`) sized from the flow's `usableDatagramFrameSize` (~1,440 bytes on Wi-Fi; larger datagrams are silently dropped). `FrameReassembler` rebuilds frames on the Mac.
-- Both sides must set `maxDatagramFrameSize` (in `TransportTLSParameters`), or datagram flows stay in `preparing` forever.
-- A datagram flow must be extracted with the group's own QUIC options plus `isDatagram = true` (`NWConnectionGroup.extractDatagramFlow()`); fresh options fail.
+- LAN only: `iceServers` is empty (no STUN/TURN), so ICE uses host candidates. Networks with client isolation block media.
+- H.264, not H.265: H.265 decodes unreliably in this WebRTC build (see `Spikes/WebRTCLoopback/README.md`).
+- The video sender uses `degradationPreference = maintainResolution` and a 2–6 Mbps bitrate range, set after the answer is applied; without the floor WebRTC starts at 480×270.
+- On the Mac the audio device module runs in manual rendering mode, so nothing plays on its speakers.
+- Keep receiver `LKRTCVideoTrack` objects alive: the ObjC wrapper removes its renderers when deallocated.
+- The sender pings every 1 s (`ControlMessage.ping`); the server closes an authenticated connection that is silent for 5 s (`FrameStreamServer.authenticatedInactivityTimeout`).
+- Each authenticated control connection starts a new WebRTC session (new offer). When WebRTC fails or doesn't connect within 10 s, the phone drops the control connection and reconnects.
+- Remote ICE candidates are held until the remote description is set (`PeerSession`); control messages can arrive out of order.
 - The client's multiplex group opens an implicit stream that never carries data, so the Mac takes the first stream that becomes ready as the control stream (`QUICTunnelAcceptor`).
 - A client multiplex group briefly reports `waiting` before `ready`; `QUICClientConnection` only reports waits longer than 2 s.
 - On iOS 18, `NWConnectionGroup(with: NWMultiplexGroup(to: .service(...)))` traps (EXC_BREAKPOINT). `QUICClientConnection` resolves the Bonjour name with a UDP `NWConnection` first and opens the group to the resolved address. Check transport changes on an iOS 18 simulator, not only macOS 26.
-- The TCP transport (tests, fallback) still sends frames length-prefixed on the stream.
-- The Android sender uses the same QUIC protocol through Kwik (pure Java): the same ALPN, datagrams, `VideoDatagram` header and Bonjour `_cam2mac._udp`. Kwik has no custom trust manager, so Android checks the pinned fingerprint right after the handshake, before sending any secret. Android can't use AWDL.
-- `PairingHello.currentVersion` is 3 (2: frames moved to datagrams; 3: video codec switched from H.264 to HEVC); mismatched apps are rejected with a version error.
+- The TCP transport (tests) carries the same control stream.
+- The Android sender uses the same protocol: Kwik (pure Java) for the QUIC control stream with the same ALPN and Bonjour `_cam2mac._udp`, and WebRTC for video. Kwik has no custom trust manager, so Android checks the pinned fingerprint right after the handshake, before sending any secret. Android can't use AWDL. Its camera frames go through `GlFrameRenderer` (rotation, mirroring, crop) into a WebRTC `SurfaceTextureHelper` surface.
+- `PairingHello.currentVersion` is 4 (2: frames moved to datagrams; 3: HEVC; 4: video moved to WebRTC); mismatched apps are rejected with a version error.
 
 ## TLS Notes
 
@@ -52,14 +52,14 @@ Identity and pairing:
 
 - Each Mac creates its own P-256 key and self-signed certificate (`SelfSignedCertificate` in Transport, stored by `TCPServer/Model/MacIdentityStore.swift` in the Keychain). There are no bundled certificates.
 - The iPhone pins the Mac certificate's SHA-256 fingerprint, learned from the pairing QR code (`PairingInvitation`, `cam2mac://pair?...`).
-- The first packet on every connection is a JSON `PairingHello` (`pair` with a one-time token, or `hello` with the registered secret). The server replies with a `PairingReply` on the same bidirectional QUIC stream and accepts frames only after `ok`. `TCPServer/Model/PairingAuthority.swift` decides.
+- The first packet on every connection is a JSON `PairingHello` (`pair` with a one-time token, or `hello` with the registered secret). The server replies with a `PairingReply` on the same bidirectional QUIC stream and accepts control messages only after `ok`. `TCPServer/Model/PairingAuthority.swift` decides.
 - The Mac advertises Bonjour `_cam2mac._udp`. The iPhone connects to the service name, so Mac IP changes don't matter.
-- `includePeerToPeer` is on for both sides (set in `TransportTLSParameters`), so discovery and streaming also work over AWDL without a shared Wi-Fi network.
+- `includePeerToPeer` is on for both sides (set in `TransportTLSParameters`), so discovery and the control channel also work over AWDL without a shared Wi-Fi network. Whether WebRTC media uses AWDL is not verified yet.
 - Rebuild both iPhone and Mac apps after changing Transport or TLS code.
 
 ## Networking Behavior
 
-The stream framing (pairing, control messages, and TCP frames) is length-prefixed:
+The stream framing (pairing and control messages) is length-prefixed:
 
 - 4-byte header
 - payload bytes
@@ -74,9 +74,9 @@ The macOS receiver allows one actively streaming iPhone client at a time.
 
 Behavior:
 
-- If an existing connection has already started streaming frames, a second client is rejected.
+- If an existing connection has already started streaming video, a second client is rejected.
 - If an existing connection is stale and never reached real streaming, a new connection may replace it.
-- A connection only counts as streaming after it authenticated and sent a frame (a complete frame reassembled from datagrams counts).
+- A connection only counts as streaming after it authenticated and the Mac decoded its first WebRTC frame (`ServerManager` calls `FrameStreamServer.markStreaming()`).
 
 This logic lives in:
 
@@ -84,7 +84,7 @@ This logic lives in:
 
 ## Protocol Fixtures
 
-`ProtocolFixtures/` holds golden wire-protocol cases (pairing hello/reply JSON, QR invitation URLs, stream framing, Annex-B start codes). The Swift tests (`Transport/Tests/TransportTests/ProtocolFixtureTests.swift`, `H264/Tests/H264Tests/AnnexBFixtureTests.swift`) and the Android tests (`ProtocolFixtureTest.kt`) both read them. When changing the protocol, update the fixture and both implementations together.
+`ProtocolFixtures/` holds golden wire-protocol cases (pairing hello/reply JSON, QR invitation URLs, stream framing, control messages). The Swift tests (`Transport/Tests/TransportTests/ProtocolFixtureTests.swift`) and the Android tests (`ProtocolFixtureTest.kt`) both read them. When changing the protocol, update the fixture and both implementations together.
 
 ## Build and Test
 
@@ -92,6 +92,8 @@ Useful package-level test command:
 
 ```bash
 cd Transport && swift test
+cd Media && swift test        # WebRTC loopback and end-to-end signaling over the control stream
+cd android && ./gradlew test assembleDebug
 ```
 
 Useful app builds:
@@ -114,7 +116,8 @@ If you are changing transport or streaming behavior, start here:
 - `Transport/Sources/Transport/FrameStreamClient.swift`
 - `Transport/Sources/Transport/FrameStreamServer.swift`
 - `Transport/Sources/Transport/QUICTunnel.swift`
-- `Transport/Sources/Transport/VideoDatagram.swift`
+- `Transport/Sources/Transport/ControlMessage.swift`
+- `Media/Sources/Media`
 - `Transport/Sources/Transport/TransportTLSParameters.swift`
 - `FrontCameraContinuation/Shared/TLSConfiguration.swift`
 
@@ -122,7 +125,8 @@ If you are changing video flow, also inspect:
 
 - `FrontCameraContinuation/FrontCameraContinuation/Model/CameraStreamer.swift`
 - `FrontCameraContinuation/TCPServer/Model/ServerManager.swift`
-- `H264/Sources/H264`
+- `Media/Sources/Media`
+- `android/app/src/main/java/com/cam2mac/sender/media/MediaSender.kt`
 
 ## Agent Guidance
 
@@ -144,6 +148,7 @@ In this repo, the most important ones are:
 
 - QUIC is intentionally custom-protocol, not HTTP/3
 - TLS is certificate-based and pinned
-- the receiver uses stream framing over QUIC
+- the control stream uses length-prefixed framing over QUIC, and carries WebRTC signaling
+- video is WebRTC (H.264, LAN only, host ICE candidates)
 - partial reads must be handled correctly
 - both apps must be rebuilt after Transport/TLS resource changes

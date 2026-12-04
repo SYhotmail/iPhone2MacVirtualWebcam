@@ -9,6 +9,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.viewModelScope
 import com.cam2mac.sender.StreamingService
+import com.cam2mac.sender.media.MediaSender
+import com.cam2mac.sender.media.MediaSessionState
 import com.cam2mac.sender.pairing.PairedMac
 import com.cam2mac.sender.pairing.PairingHello
 import com.cam2mac.sender.pairing.PairingInvitation
@@ -21,7 +23,6 @@ import com.cam2mac.sender.transport.ReceiverDiscovery
 import com.cam2mac.sender.transport.StreamStatus
 import com.cam2mac.sender.video.GlFrameRenderer
 import com.cam2mac.sender.video.CameraFacing
-import com.cam2mac.sender.video.HevcEncoder
 import com.cam2mac.sender.video.StreamSize
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -94,7 +95,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
     private var screenVisible = false
 
     @Volatile private var client: FrameStreamClient? = null
-    private var encoder: HevcEncoder? = null
+    private var media: MediaSender? = null
     private var startJob: Job? = null
     private var statusJob: Job? = null
 
@@ -150,7 +151,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         it.copy(camera = if (it.camera == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT)
     }
 
-    /** A new size needs a new encoder: a running stream restarts with it. */
+    /** A new size needs a new video pipeline: a running stream restarts with it. */
     fun setStreamSize(size: StreamSize) {
         viewModelScope.launch {
             settingsStore.update { it.copy(streamSize = size) }
@@ -207,18 +208,21 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
             }
             val pendingToken = AtomicReference(mac.pendingToken)
 
-            val encoder = try {
-                HevcEncoder(
-                    size = settings.streamSize,
-                    onFrame = { frame -> client?.send(frame.data, frame.isKeyframe) },
-                    onError = { error -> viewModelScope.launch { fail(error.message ?: "Video encoder failed") } },
+            val media = try {
+                MediaSender(
+                    context = getApplication(),
+                    width = settings.streamSize.width,
+                    height = settings.streamSize.height,
+                    onSignal = { message -> client?.send(message) },
+                    // A fresh control connection starts a fresh WebRTC session.
+                    onStateChanged = { state -> if (state == MediaSessionState.FAILED) client?.reconnect() },
                 )
             } catch (error: Exception) {
-                fail(error.message ?: "Could not start the video encoder")
+                fail(error.message ?: "Could not start WebRTC")
                 return@launch
             }
-            this@SenderViewModel.encoder = encoder
-            renderer.setEncoderSurface(encoder.inputSurface, encoder.width, encoder.height)
+            this@SenderViewModel.media = media
+            renderer.setEncoderSurface(media.inputSurface, media.width, media.height)
 
             val client = FrameStreamClient(
                 candidates = { candidates(mac.serviceName, settings) },
@@ -234,12 +238,18 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
                         viewModelScope.launch { store.markPaired() }
                     }
                 },
-                onKeyframeRequest = encoder::requestKeyframe,
+                onControlMessage = media::handle,
             )
             this@SenderViewModel.client = client
             statusJob = launch {
                 client.status.collect { status ->
-                    if (status is StreamStatus.Failed) fail(status.reason) else _status.value = status
+                    when (status) {
+                        is StreamStatus.Failed -> return@collect fail(status.reason)
+                        // Each authenticated connection offers a new WebRTC session.
+                        StreamStatus.Streaming -> media.start()
+                        else -> media.stop()
+                    }
+                    _status.value = status
                 }
             }
             client.start()
@@ -257,8 +267,8 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         client?.close()
         client = null
         renderer.setEncoderSurface(null)
-        encoder?.release()
-        encoder = null
+        media?.release()
+        media = null
         _status.value = StreamStatus.Idle
     }
 

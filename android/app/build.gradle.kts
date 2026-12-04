@@ -63,6 +63,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kwik)
     implementation(libs.agent15)
+    implementation(libs.webrtc)
 
     testImplementation(libs.junit)
     testImplementation(libs.bouncycastle.pkix)
