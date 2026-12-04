@@ -9,7 +9,7 @@ import AppKit
 import Combine
 import CoreMedia
 import Foundation
-import H264
+import Media
 import Network
 import Synchronization
 import Transport
@@ -26,10 +26,11 @@ final class ServerManager: @unchecked Sendable {
     private let frameConverter = VirtualCameraSampleBufferConverter()
     private let blurProcessor = BackgroundBlurMetalRenderer()
     private var decodedFrameCancellable: Task<Void,Never>?
-    private var decodedFrameInputCancellable: AnyCancellable?
     private var _sharedFrameProvider: AnyPublisher<CMSampleBuffer, Never>!
     private let processedFramePublisher = PassthroughSubject<CMSampleBuffer, Never>()
-    let decoder = VideoDecoder()
+    private var mediaReceiver: MediaReceiver!
+    /// Set once the current sender's first frame arrived, so the server keeps other senders out.
+    private let hasMarkedStreaming = Mutex(false)
     let queue = DispatchQueue(label: "videoeffect.queue")
     private let frameProcessingStateQueue = DispatchQueue(label: "server.frame-processing.state")
     private var frameProcessingState = FrameProcessingState()
@@ -53,6 +54,31 @@ final class ServerManager: @unchecked Sendable {
         self.pairingAuthority = pairingAuthority
         self.certificateFingerprint = identity.fingerprint
         self.preferredServiceName = serviceName
+        self.mediaReceiver = MediaReceiver(
+            onSignal: { [streamServer] message in
+                Task { await streamServer.send(message) }
+            },
+            onStateChanged: { [streamServer] state in
+                // The sender reconnects with a fresh session.
+                guard state == .failed else { return }
+                Task { await streamServer.disconnectClients() }
+            },
+            onFrame: { [weak self] pixelBuffer in
+                self?.handleReceivedFrame(pixelBuffer)
+            }
+        )
+    }
+
+    private func handleReceivedFrame(_ pixelBuffer: CVPixelBuffer) {
+        let isFirstFrame = hasMarkedStreaming.withLock { marked in
+            defer { marked = true }
+            return !marked
+        }
+        if isFirstFrame {
+            Task { await streamServer.markStreaming() }
+        }
+        guard let sampleBuffer = SendableSampleBuffer(pixelBuffer: pixelBuffer) else { return }
+        enqueueLatestDecodedFrame(sampleBuffer.value)
     }
     
     private func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer? {
@@ -131,15 +157,13 @@ final class ServerManager: @unchecked Sendable {
             await bindStreamServerCore()
         }
 
-        bindDecodedFrameProcessing()
-        
         decodedFrameCancellable = Task {
             guard !Task.isCancelled else {
                 return
             }
             
             let stream = sharedFrameProvider
-                .map { VideoDecoder.SendableSampleBuffer(value: $0) }
+                .map { SendableSampleBuffer(value: $0) }
                 .values
             
             for await bufferWrapper in stream {
@@ -153,8 +177,8 @@ final class ServerManager: @unchecked Sendable {
     }
     
     private func bindStreamServerCore() async {
-        await streamServer.setFrameHandler { [weak self] data in
-            self?.decoder.scheduleToDecode(data)
+        await streamServer.setControlMessageHandler { [mediaReceiver] message in
+            mediaReceiver?.handle(message)
         }
 
         await streamServer.setStreamUnavailableHandler { [weak self] in
@@ -189,13 +213,6 @@ final class ServerManager: @unchecked Sendable {
         await streamServer.stop()
     }
     
-    private func bindDecodedFrameProcessing() {
-        decodedFrameInputCancellable = decoder.publisher
-            .sink { [weak self] sampleBuffer in
-                self?.enqueueLatestDecodedFrame(sampleBuffer.value)
-            }
-    }
-
     private func enqueueLatestDecodedFrame(_ sampleBuffer: CMSampleBuffer) {
         var shouldStartProcessing = false
         frameProcessingStateQueue.sync {
@@ -244,12 +261,9 @@ final class ServerManager: @unchecked Sendable {
     }
 
     private func handleStreamUnavailable() {
+        mediaReceiver.stop()
+        hasMarkedStreaming.withLock { $0 = false }
         clearPendingDecodedFrames()
-        resetDecoder()
-    }
-
-    private func resetDecoder() {
-        decoder.scheduleToReset()
     }
     
     func stop() {
@@ -257,21 +271,20 @@ final class ServerManager: @unchecked Sendable {
             unbindCore()
         }
         
+        mediaReceiver.stop()
         Task {
-            await decoder.reset()
             await stopCore()
         }
     }
     
     private func unbindStreamServerCore() async {
-        await streamServer.setFrameHandler(nil)
+        await streamServer.setControlMessageHandler(nil)
         await streamServer.setStreamUnavailableHandler(nil)
         await streamServer.setHelloAuthorizer(nil)
     }
     
     private func unbindCore() {
         decodedFrameCancellable?.cancel()
-        decodedFrameInputCancellable = nil
         clearPendingDecodedFrames()
         Task {
             await unbindStreamServerCore()

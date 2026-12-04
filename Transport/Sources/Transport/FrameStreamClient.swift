@@ -1,12 +1,11 @@
 import Foundation
 import Network
 
-/// Sends frame data to a paired receiver over the configured network transport.
+/// Carries a sender's control stream to a paired receiver: pairing first, then `ControlMessage`s
+/// (WebRTC signaling and keepalives). Media itself travels over WebRTC.
 ///
 /// After the transport becomes ready the client sends a `PairingHello` and only reports
-/// `.connected` once the receiver accepts it. Over QUIC, frames then go out as datagrams
-/// (late or lost frames are dropped, not retransmitted) and the stream carries control
-/// messages; over TCP, frames stay on the stream.
+/// `.connected` once the receiver accepts it. While connected it pings every `keepaliveInterval`.
 public actor FrameStreamClient {
     public enum Status: Equatable, Sendable {
         case idle
@@ -53,14 +52,17 @@ public actor FrameStreamClient {
             guard let oldValue, oldValue !== connection else {
                 return
             }
-            datagramFlow = nil
+            keepaliveTask = nil
             oldValue.cancel()
         }
     }
-    /// Carries video frames once paired; `nil` over TCP.
-    private var datagramFlow: (any TransportDatagramFlow)?
-    private var nextFrameID: UInt32 = 0
-    private var onKeyframeRequested: (@Sendable () -> Void)?
+    private var keepaliveTask: Task<Void, Never>? {
+        didSet { oldValue?.cancel() }
+    }
+    private var onControlMessage: (@Sendable (ControlMessage) -> Void)?
+
+    /// Must stay well under `FrameStreamServer.authenticatedInactivityTimeout`.
+    public static let keepaliveInterval: Duration = .seconds(1)
 
     typealias TransportConnectionFactory = @Sendable (Destination) -> any TransportConnection
 
@@ -114,9 +116,9 @@ public actor FrameStreamClient {
         onStatusChanged = handler
     }
 
-    /// Called when the receiver lost frames and needs a keyframe to recover.
-    public func setKeyframeRequestHandler(_ handler: (@Sendable () -> Void)?) {
-        onKeyframeRequested = handler
+    /// Called for each control message from the receiver.
+    public func setControlMessageHandler(_ handler: (@Sendable (ControlMessage) -> Void)?) {
+        onControlMessage = handler
     }
 
     public func connect(to destination: Destination) {
@@ -170,28 +172,14 @@ public actor FrameStreamClient {
         connection = nil
     }
 
-    /// Sends one encoded frame; dropped until the receiver accepted the hello.
-    ///
-    /// `isKeyframe` lets the receiver resume after a loss: it skips frames until the next keyframe.
-    public func send(_ data: Data, isKeyframe: Bool) async {
+    /// Sends a control message; dropped until the receiver accepted the hello.
+    public func send(_ message: ControlMessage) async {
         guard let connection, status == .connected else {
             return
         }
 
         do {
-            if let datagramFlow {
-                let frameID = nextFrameID
-                nextFrameID &+= 1
-                let chunks = VideoDatagram.chunks(
-                    of: data,
-                    frameID: frameID,
-                    isKeyframe: isKeyframe,
-                    maximumDatagramSize: datagramFlow.maximumDatagramSize
-                )
-                chunks.forEach(datagramFlow.send)
-            } else {
-                try await connection.send(content: FramePacket.packetized(data))
-            }
+            try await connection.send(content: FramePacket.packetized(message.encoded()))
         } catch {
             debugPrint("❌ Error: \(error.localizedDescription)")
         }
@@ -246,12 +234,8 @@ public actor FrameStreamClient {
 
         if reply.ok {
             currentDestination?.hello = destination.hello.afterPairing
-            if let flow = connection.openDatagramFlow() {
-                flow.start(queue: .global(qos: .userInitiated))
-                datagramFlow = flow
-                nextFrameID = 0
-            }
             listenForControlMessages(on: connection, sourceID: sourceID)
+            startKeepalive(on: connection)
             status = .connected
         } else {
             status = .rejected(reason: reply.reason)
@@ -262,18 +246,30 @@ public actor FrameStreamClient {
     /// Reads receiver messages until the stream ends; connection failures are reported by state updates.
     private func listenForControlMessages(on connection: any TransportConnection, sourceID: ObjectIdentifier) {
         Task { [weak self] in
-            while let message = try? await FramePacket.read(from: connection, maximumPayloadSize: 64) {
+            while let payload = try? await FramePacket.read(from: connection, maximumPayloadSize: ControlMessage.maximumEncodedSize) {
                 guard let self else { return }
+                // A message this build doesn't know is skipped: a newer receiver may add types.
+                guard let message = try? ControlMessage.decode(payload) else { continue }
                 await self.handleControlMessage(message, sourceID: sourceID)
             }
         }
     }
 
-    private func handleControlMessage(_ message: Data, sourceID: ObjectIdentifier) {
-        guard connectionID == sourceID,
-              message.first.flatMap(StreamControlMessage.init(rawValue:)) == .keyframeRequest else {
+    private func handleControlMessage(_ message: ControlMessage, sourceID: ObjectIdentifier) {
+        guard connectionID == sourceID, message != .ping else {
             return
         }
-        onKeyframeRequested?()
+        onControlMessage?(message)
+    }
+
+    private func startKeepalive(on connection: any TransportConnection) {
+        let ping = (try? ControlMessage.ping.encoded()).map(FramePacket.packetized) ?? Data()
+        keepaliveTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.keepaliveInterval)
+                guard !Task.isCancelled else { return }
+                try? await connection.send(content: ping)
+            }
+        }
     }
 }

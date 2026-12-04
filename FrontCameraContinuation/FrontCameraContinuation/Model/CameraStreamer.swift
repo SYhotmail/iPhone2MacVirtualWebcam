@@ -9,7 +9,7 @@
 @preconcurrency import AVFoundation
 import UIKit
 import Combine
-import H264
+import Media
 import Transport
 
 nonisolated
@@ -18,7 +18,7 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
 
     private let captureSessionManager = CaptureSessionManager()
     private let streamClient: FrameStreamClient
-    private var encoder: VideoEncoder!
+    private var mediaSender: MediaSender!
     private let reconnectQueue = DispatchQueue(label: "camera.streamer.reconnect", qos: .utility)
     private var reconnectWorkItem: DispatchWorkItem? {
         didSet {
@@ -33,13 +33,7 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     let isConnectedPublisher = CurrentValueSubject<Bool, Never>(false)
     let connectionStatusPublisher = CurrentValueSubject<ConnectionStatus, Never>(.idle)
     let isStreamingRequestedPublisher = CurrentValueSubject<Bool, Never>(false)
-    private struct EncodedPacket {
-        let data: Data
-        let isKeyframe: Bool
-    }
-    /// Encoded packets in encoder order; one consumer sends them so frame order is kept on the wire.
-    private let outgoingPackets: AsyncStream<EncodedPacket>.Continuation
-    
+
     var session: AVCaptureSession {
         captureSessionManager.session
     }
@@ -47,30 +41,20 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     init(tlsConfiguration: TLSConfiguration = .default) throws {
         let streamClient = FrameStreamClient(transport: tlsConfiguration.transport)
         self.streamClient = streamClient
-        let (packets, continuation) = AsyncStream.makeStream(of: EncodedPacket.self, bufferingPolicy: .unbounded)
-        self.outgoingPackets = continuation
         super.init()
-        Task { [weak self] in
-            for await packet in packets {
-                guard let self, !Task.isCancelled else {
-                    return
+        // Signaling for the WebRTC session rides on the paired control stream.
+        mediaSender = MediaSender(
+            onSignal: { message in
+                Task { await streamClient.send(message) }
+            },
+            onStateChanged: { [weak self] state in
+                // ICE failed or never connected: reconnect the control stream and offer again.
+                if state == .failed {
+                    self?.handleConnectionFailure()
                 }
-                await self.streamClient.send(packet.data, isKeyframe: packet.isKeyframe)
-            }
-        }
-        
-        encoder = .init(
-            expectedFrameRate: VirtualCameraConfiguration.frameRate,
-            maxKeyInterval: VirtualCameraConfiguration.frameRate,
-            outputHandler: { [weak self] data, isKeyframe in
-                self?.send(data, isKeyframe: isKeyframe)
             }
         )
         bind()
-    }
-    
-    deinit {
-        outgoingPackets.finish()
     }
 
     private func bind() {
@@ -88,13 +72,18 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
             await streamClient.setConnectivityChangedHandler { [weak self] isConnected in
                 self?.isConnectedPublisher.value = isConnected
             }
-            await streamClient.setKeyframeRequestHandler { [weak self] in
-                self?.encoder.scheduleToForceKeyframe()
+            await streamClient.setControlMessageHandler { [weak self] message in
+                self?.mediaSender.handle(message)
             }
             await streamClient.setStatusChangedHandler { [weak self] status in
                 self?.connectionStatusPublisher.value = status
-                if status == .failed {
+                switch status {
+                case .connected:
+                    self?.mediaSender.start()
+                case .failed:
                     self?.handleConnectionFailure()
+                case .idle, .connecting, .rejected:
+                    self?.mediaSender.stop()
                 }
             }
         }
@@ -139,19 +128,15 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         captureSessionManager.stopRunning()
     }
 
-    private func encoderInvalidate() {
-        encoder.scheduleToInvalidate()
+    private func stopMedia() {
+        mediaSender.stop()
     }
-    
+
     func stopStreaming() {
         shouldAutoResume = false
         isStreamingRequestedPublisher.value = false
         cancelPendingReconnect()
         disconnect()
-    }
-
-    private func send(_ data: Data, isKeyframe: Bool) {
-        outgoingPackets.yield(EncodedPacket(data: data, isKeyframe: isKeyframe))
     }
 
     private func handleSessionInterrupted(_ reason: AVCaptureSession.InterruptionReason?) {
@@ -187,14 +172,14 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         guard shouldAutoResume else { return }
 
         cancelPendingReconnect()
-        encoderInvalidate()
+        stopMedia()
         scheduleToReconnect()
 
         try? captureSessionManager.reconfigureCurrent(delegate: self)
     }
     
     private func disconnect() {
-        encoderInvalidate()
+        stopMedia()
         Task {
             await streamClient.disconnect()
         }
@@ -202,7 +187,7 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
 
     private func handleConnectionFailure() {
         guard shouldAutoResume else { return }
-        encoderInvalidate()
+        stopMedia()
         Task {
             await streamClient.disconnectPreservingStatus()
         }
@@ -239,7 +224,8 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
                        from connection: AVCaptureConnection) {
         sampleBufferPublisher.send(sampleBuffer)
         guard shouldAutoResume, let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        encoder.scheduleToEncode(imageBuffer: imageBuffer)
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        mediaSender.push(imageBuffer, timestampNs: Int64(CMTimeGetSeconds(timestamp) * 1_000_000_000))
     }
 }
 

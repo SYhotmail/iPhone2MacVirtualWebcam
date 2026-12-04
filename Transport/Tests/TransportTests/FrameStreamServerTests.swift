@@ -24,43 +24,30 @@ struct FrameStreamServerTests {
     }
 
     @Test
-    func readsCompleteFrameFromConnection() async throws {
+    func deliversControlMessageAfterAcceptedHello() async throws {
         let listener = MockTransportListener()
-        let connection = MockTransportConnection(
-            receiveResults: helloResults() + [
-                .success(Data([0x00, 0x00, 0x00, 0x03])),
-                .success(Data([0xAA, 0xBB, 0xCC])),
-            ]
-        )
+        let connection = MockTransportConnection(receiveResults: helloResults() + controlResults(offer))
         let server = await makeAcceptingServer(listener)
 
-        let recorder = FrameRecorder()
-        await server.setFrameHandler { data in
-            Task {
-                await recorder.store(data)
-            }
-        }
+        let messages = MessageCollector()
+        await server.setControlMessageHandler { messages.append($0) }
 
         try await server.start(on: 9999)
         listener.simulateNewConnection(connection)
         await waitForCondition { connection.startedQueues.count == 1 }
         connection.simulateState(.ready)
-        let receivedFrame = await recorder.waitForFrame()
+        await waitForCondition { messages.snapshot().count == 1 }
 
-        #expect(receivedFrame == Data([0xAA, 0xBB, 0xCC]))
+        #expect(messages.snapshot() == [offer])
         #expect(decodedReplies(connection) == [.accepted])
     }
 
     @Test
-    func requestsEntireFramePayloadInSingleReceive() async throws {
+    func requestsEntireMessagePayloadInSingleReceive() async throws {
         let listener = MockTransportListener()
-        let connection = MockTransportConnection(
-            receiveResults: helloResults() + [
-                .success(Data([0x00, 0x00, 0x00, 0x03])),
-                .success(Data([0xAA, 0xBB, 0xCC])),
-            ]
-        )
+        let connection = MockTransportConnection(receiveResults: helloResults() + controlResults(offer))
         let server = await makeAcceptingServer(listener)
+        let payloadSize = try offer.encoded().count
 
         try await server.start(on: 9999)
         listener.simulateNewConnection(connection)
@@ -69,7 +56,55 @@ struct FrameStreamServerTests {
         await waitForCondition { connection.receiveRequests.count >= 4 }
 
         #expect(connection.receiveRequests[2] == .init(minimumIncompleteLength: 1, maximumLength: 4))
-        #expect(connection.receiveRequests[3] == .init(minimumIncompleteLength: 1, maximumLength: 3))
+        #expect(connection.receiveRequests[3] == .init(minimumIncompleteLength: 1, maximumLength: payloadSize))
+    }
+
+    @Test
+    func keepalivesAndUnknownMessagesAreNotDelivered() async throws {
+        let listener = MockTransportListener()
+        let unknown = FramePacket.packetized(Data(#"{"type":"future"}"#.utf8))
+        let connection = MockTransportConnection(
+            receiveResults: helloResults() + controlResults(.ping) + [.success(unknown.prefix(4)), .success(unknown.dropFirst(4))]
+                + controlResults(offer),
+            endsWhenEmpty: false
+        )
+        let server = await makeAcceptingServer(listener)
+        let messages = MessageCollector()
+        await server.setControlMessageHandler { messages.append($0) }
+
+        try await server.start(on: 9999)
+        listener.simulateNewConnection(connection)
+        await waitForCondition { connection.startedQueues.count == 1 }
+        connection.simulateState(.ready)
+        await waitForCondition { messages.snapshot().count == 1 }
+
+        #expect(messages.snapshot() == [offer])
+        #expect(connection.cancelCallCount == 0)
+    }
+
+    @Test
+    func sendsControlMessagesOnlyToAuthenticatedSender() async throws {
+        let listener = MockTransportListener()
+        let connection = MockTransportConnection(receiveResults: helloResults(), endsWhenEmpty: false)
+        let server = await makeAcceptingServer(listener)
+        let answer = ControlMessage.answer(sdp: "v=0 answer")
+
+        try await server.start(on: 9999)
+        listener.simulateNewConnection(connection)
+        await waitForCondition { connection.startedQueues.count == 1 }
+        await server.send(answer)
+        #expect(connection.sentPayloads.isEmpty)
+
+        connection.simulateState(.ready)
+        // The sender counts as authenticated once the accepted reply was written.
+        let deadline = ContinuousClock.now + .seconds(1)
+        while connection.sentPayloads.count < 2, ContinuousClock.now < deadline {
+            await server.send(answer)
+            await Task.yield()
+        }
+
+        #expect(decodedReplies(connection) == [.accepted])
+        #expect(try ControlMessage.decode(#require(connection.sentPayloads.last).dropFirst(4)) == answer)
     }
 
     @Test
@@ -98,27 +133,16 @@ struct FrameStreamServerTests {
     @Test
     func rejectsSecondConnectionWhileFirstClientIsStillStreaming() async throws {
         let listener = MockTransportListener()
-        var receiveResults = helloResults()
-        for _ in 0..<128 {
-            receiveResults.append(.success(Data([0x00, 0x00, 0x00, 0x03])))
-            receiveResults.append(.success(Data([0xAA, 0xBB, 0xCC])))
-        }
-        let firstConnection = MockTransportConnection(receiveResults: receiveResults)
+        let firstConnection = MockTransportConnection(receiveResults: helloResults(), endsWhenEmpty: false)
         let secondConnection = MockTransportConnection(receiveResults: [])
         let server = await makeAcceptingServer(listener)
-        let recorder = FrameRecorder()
-
-        await server.setFrameHandler { data in
-            Task {
-                await recorder.store(data)
-            }
-        }
 
         try await server.start(on: 9999)
         listener.simulateNewConnection(firstConnection)
         await waitForCondition { firstConnection.startedQueues.count == 1 }
         firstConnection.simulateState(.ready)
-        _ = await recorder.waitForFrame()
+        await waitForCondition { decodedReplies(firstConnection) == [.accepted] }
+        await server.markStreaming()
 
         listener.simulateNewConnection(secondConnection)
         await waitForCondition { secondConnection.forceCancelCallCount == 1 }
@@ -155,37 +179,29 @@ struct FrameStreamServerTests {
         let listener = MockTransportListener()
         let packet = FramePacket.packetized(try JSONEncoder().encode(validHello))
         var results = packet.map { Result<Data, Error>.success(Data([$0])) }
-        results += [.success(Data([0x00, 0x00, 0x00, 0x01])), .success(Data([0x42]))]
+        results += controlResults(offer)
         let connection = MockTransportConnection(receiveResults: results)
         let server = await makeAcceptingServer(listener)
-        let recorder = FrameRecorder()
-        await server.setFrameHandler { data in
-            Task { await recorder.store(data) }
-        }
+        let messages = MessageCollector()
+        await server.setControlMessageHandler { messages.append($0) }
 
         try await server.start(on: 9999)
         listener.simulateNewConnection(connection)
         await waitForCondition { connection.startedQueues.count == 1 }
         connection.simulateState(.ready)
+        await waitForCondition { messages.snapshot().count == 1 }
 
-        #expect(await recorder.waitForFrame() == Data([0x42]))
+        #expect(messages.snapshot() == [offer])
     }
 
     @Test
-    func rejectedHelloGetsReplyAndNoFramesAreDelivered() async throws {
+    func rejectedHelloGetsReplyAndNoMessagesAreDelivered() async throws {
         let listener = MockTransportListener()
         let badHello = PairingHello.hello(clientID: UUID(), secret: Data(repeating: 1, count: 32))
-        let connection = MockTransportConnection(
-            receiveResults: helloResults(badHello) + [
-                .success(Data([0x00, 0x00, 0x00, 0x01])),
-                .success(Data([0x42])),
-            ]
-        )
+        let connection = MockTransportConnection(receiveResults: helloResults(badHello) + controlResults(offer))
         let server = await makeAcceptingServer(listener)
-        let recorder = FrameRecorder()
-        await server.setFrameHandler { data in
-            Task { await recorder.store(data) }
-        }
+        let messages = MessageCollector()
+        await server.setControlMessageHandler { messages.append($0) }
 
         try await server.start(on: 9999)
         listener.simulateNewConnection(connection)
@@ -195,7 +211,8 @@ struct FrameStreamServerTests {
 
         #expect(decodedReplies(connection) == [.rejected("bad secret")])
         #expect(connection.cancelCallCount == 1)
-        #expect(await recorder.waitForFrame(timeoutNanoseconds: 50_000_000) == nil)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(messages.snapshot().isEmpty)
     }
 
     @Test
@@ -251,65 +268,6 @@ struct FrameStreamServerTests {
     }
 
     @Test
-    func reassemblesDatagramFramesAfterPairing() async throws {
-        let listener = MockTransportListener()
-        let keyframe = Data(repeating: 1, count: 250)
-        let flow = ServerMockDatagramFlow(datagrams: chunks(keyframe, id: 0, keyframe: true) + chunks(Data([2]), id: 1, keyframe: false))
-        let connection = MockTransportConnection(receiveResults: helloResults(), endsWhenEmpty: false, datagramFlow: flow)
-        let server = await makeAcceptingServer(listener)
-        let frames = FrameCollector()
-        await server.setFrameHandler { frames.append($0) }
-
-        try await server.start(on: 9999)
-        listener.simulateNewConnection(connection)
-        await waitForCondition { connection.startedQueues.count == 1 }
-        connection.simulateState(.ready)
-        await waitForCondition { frames.snapshot().count == 2 }
-
-        #expect(frames.snapshot() == [keyframe, Data([2])])
-        #expect(flow.startCount == 1)
-        #expect(decodedReplies(connection) == [.accepted])
-    }
-
-    @Test
-    func lostDatagramFrameRequestsKeyframeOnStream() async throws {
-        let listener = MockTransportListener()
-        // Frame 1 is lost; frame 2 can't be decoded without it.
-        let flow = ServerMockDatagramFlow(datagrams: chunks(Data([1]), id: 0, keyframe: true) + chunks(Data([3]), id: 2, keyframe: false))
-        let connection = MockTransportConnection(receiveResults: helloResults(), endsWhenEmpty: false, datagramFlow: flow)
-        let server = await makeAcceptingServer(listener)
-        let frames = FrameCollector()
-        await server.setFrameHandler { frames.append($0) }
-        let keyframeRequest = FramePacket.packetized(Data([StreamControlMessage.keyframeRequest.rawValue]))
-
-        try await server.start(on: 9999)
-        listener.simulateNewConnection(connection)
-        await waitForCondition { connection.startedQueues.count == 1 }
-        connection.simulateState(.ready)
-        await waitForCondition { connection.sentPayloads.contains(keyframeRequest) }
-
-        #expect(connection.sentPayloads.contains(keyframeRequest))
-        #expect(frames.snapshot() == [Data([1])])
-    }
-
-    @Test
-    func rejectedHelloDoesNotOpenDatagramFlow() async throws {
-        let listener = MockTransportListener()
-        let flow = ServerMockDatagramFlow(datagrams: [])
-        let badHello = PairingHello.hello(clientID: UUID(), secret: Data(repeating: 1, count: 32))
-        let connection = MockTransportConnection(receiveResults: helloResults(badHello), datagramFlow: flow)
-        let server = await makeAcceptingServer(listener)
-
-        try await server.start(on: 9999)
-        listener.simulateNewConnection(connection)
-        await waitForCondition { connection.startedQueues.count == 1 }
-        connection.simulateState(.ready)
-        await waitForCondition { connection.cancelCallCount == 1 }
-
-        #expect(flow.startCount == 0)
-    }
-
-    @Test
     func advertisesBonjourServiceWhenNamed() async throws {
         let listener = MockTransportListener()
         let server = FrameStreamServer(listenerFactory: { _ in listener })
@@ -338,8 +296,11 @@ private func makeAcceptingServer(_ listener: MockTransportListener) async -> Fra
     return server
 }
 
-private func chunks(_ frame: Data, id: UInt32, keyframe: Bool) -> [Data] {
-    VideoDatagram.chunks(of: frame, frameID: id, isKeyframe: keyframe, maximumDatagramSize: 110)
+private let offer = ControlMessage.offer(sdp: "v=0 offer")
+
+private func controlResults(_ message: ControlMessage) -> [Result<Data, Error>] {
+    let packet = FramePacket.packetized(try! message.encoded())
+    return [.success(packet.prefix(4)), .success(packet.dropFirst(4))]
 }
 
 private func decodedReplies(_ connection: MockTransportConnection) -> [PairingReply] {
@@ -350,22 +311,6 @@ private func waitForCondition(timeoutNanoseconds: UInt64 = 1_000_000_000, _ cond
     let deadline = ContinuousClock.now + .nanoseconds(Int(timeoutNanoseconds))
     while !condition(), ContinuousClock.now < deadline {
         await Task.yield()
-    }
-}
-
-private actor FrameRecorder {
-    private var frame: Data?
-
-    func store(_ data: Data) {
-        frame = data
-    }
-
-    func waitForFrame(timeoutNanoseconds: UInt64 = 1_000_000_000) async -> Data? {
-        let deadline = ContinuousClock.now + .nanoseconds(Int(timeoutNanoseconds))
-        while frame == nil, ContinuousClock.now < deadline {
-            await Task.yield()
-        }
-        return frame
     }
 }
 
@@ -427,16 +372,10 @@ private final class MockTransportConnection: @unchecked Sendable, TransportConne
     private(set) var receiveRequests = [ReceiveRequest]()
     private var receiveResults: [Result<Data, Error>]
     private let endsWhenEmpty: Bool
-    private let datagramFlow: ServerMockDatagramFlow?
 
-    init(receiveResults: [Result<Data, Error>], endsWhenEmpty: Bool = true, datagramFlow: ServerMockDatagramFlow? = nil) {
+    init(receiveResults: [Result<Data, Error>], endsWhenEmpty: Bool = true) {
         self.receiveResults = receiveResults
         self.endsWhenEmpty = endsWhenEmpty
-        self.datagramFlow = datagramFlow
-    }
-
-    func openDatagramFlow() -> (any TransportDatagramFlow)? {
-        datagramFlow
     }
 
     func start(queue: DispatchQueue) {
@@ -482,38 +421,9 @@ private final class MockTransportConnection: @unchecked Sendable, TransportConne
     }
 }
 
-private final class ServerMockDatagramFlow: @unchecked Sendable, TransportDatagramFlow {
-    let maximumDatagramSize = 110
+private final class MessageCollector: @unchecked Sendable {
     private let lock = NSLock()
-    private var pending: [Data]
-    private var _startCount = 0
-
-    var startCount: Int { lock.withLock { _startCount } }
-
-    init(datagrams: [Data]) {
-        pending = datagrams
-    }
-
-    func start(queue: DispatchQueue) {
-        lock.withLock { _startCount += 1 }
-    }
-
-    func cancel() {}
-
-    func send(_ datagram: Data) {}
-
-    func receive() async throws -> Data {
-        if let next = lock.withLock({ pending.isEmpty ? nil : pending.removeFirst() }) {
-            return next
-        }
-        try await Task.sleep(for: .seconds(60))
-        throw NWError.posix(.ENOTCONN)
-    }
-}
-
-private final class FrameCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var frames = [Data]()
-    func append(_ frame: Data) { lock.withLock { frames.append(frame) } }
-    func snapshot() -> [Data] { lock.withLock { frames } }
+    private var messages = [ControlMessage]()
+    func append(_ message: ControlMessage) { lock.withLock { messages.append(message) } }
+    func snapshot() -> [ControlMessage] { lock.withLock { messages } }
 }

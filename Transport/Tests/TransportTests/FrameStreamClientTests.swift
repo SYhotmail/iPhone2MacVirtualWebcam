@@ -45,21 +45,22 @@ struct FrameStreamClientTests {
         mockConnection.simulateState(.ready)
         #expect(await recorder.waitForCount(2) == [.connecting, .connected])
 
-        await manager.send(Data([0x01, 0x02, 0x03]), isKeyframe: true)
+        let offer = ControlMessage.offer(sdp: "v=0 offer")
+        await manager.send(offer)
 
         let sent = mockConnection.sentPayloads
-        #expect(sent.count == 2)
         #expect(try JSONDecoder().decode(PairingHello.self, from: sent[0].dropFirst(4)) == Self.pairHello)
-        #expect(sent[1] == FramePacket.packetized(Data([0x01, 0x02, 0x03])))
+        #expect(sent.count == 2)
+        #expect(try ControlMessage.decode(sent[1].dropFirst(4)) == offer)
     }
 
     @Test
-    func dropsFramesBeforeHandshakeCompletes() async {
+    func dropsMessagesBeforeHandshakeCompletes() async {
         let mockConnection = MockTransportConnection()
         let manager = FrameStreamClient(connectionFactory: { _ in mockConnection })
 
         await manager.connect(to: Self.destination)
-        await manager.send(Data([0x01]), isKeyframe: true)
+        await manager.send(.offer(sdp: "v=0"))
 
         #expect(mockConnection.sentPayloads.isEmpty)
     }
@@ -111,52 +112,43 @@ struct FrameStreamClientTests {
     }
 
     @Test
-    func sendsFramesAsDatagramChunksWhenTunnelHasDatagramFlow() async throws {
-        let flow = MockDatagramFlow(maximumDatagramSize: 110)
-        let mockConnection = MockTransportConnection(replies: [.accepted], datagramFlow: flow)
+    func receiverMessagesReachHandlerButPingsDoNot() async throws {
+        let answer = ControlMessage.answer(sdp: "v=0 answer")
+        let stream = FramePacket.packetized(try ControlMessage.ping.encoded()) + FramePacket.packetized(try answer.encoded())
+        let mockConnection = MockTransportConnection(replies: [.accepted], trailingStreamData: stream)
         let manager = FrameStreamClient(connectionFactory: { _ in mockConnection })
-        let recorder = StatusRecorder()
-        await manager.setStatusChangedHandler { status in
-            Task { await recorder.append(status) }
-        }
-
-        await manager.connect(to: Self.destination)
-        mockConnection.simulateState(.ready)
-        _ = await recorder.waitForCount(2)
-        let keyframe = Data(repeating: 1, count: 250)
-        await manager.send(keyframe, isKeyframe: true)
-        await manager.send(Data([2]), isKeyframe: false)
-
-        #expect(flow.startCount == 1)
-        #expect(mockConnection.sentPayloads.count == 1) // only the hello on the stream
-        let parsed = try flow.sent.map { try #require(VideoDatagram.parse($0)) }
-        #expect(parsed.map(\.header) == [
-            .init(frameID: 0, chunkIndex: 0, chunkCount: 3, isKeyframe: true),
-            .init(frameID: 0, chunkIndex: 1, chunkCount: 3, isKeyframe: true),
-            .init(frameID: 0, chunkIndex: 2, chunkCount: 3, isKeyframe: true),
-            .init(frameID: 1, chunkIndex: 0, chunkCount: 1, isKeyframe: false),
-        ])
-        #expect(parsed.prefix(3).reduce(into: Data()) { $0.append($1.payload) } == keyframe)
-    }
-
-    @Test
-    func keyframeRequestOnStreamCallsHandler() async {
-        let keyframeRequest = FramePacket.packetized(Data([StreamControlMessage.keyframeRequest.rawValue]))
-        let mockConnection = MockTransportConnection(replies: [.accepted], trailingStreamData: keyframeRequest)
-        let manager = FrameStreamClient(connectionFactory: { _ in mockConnection })
-        let requests = RequestCounter()
-        await manager.setKeyframeRequestHandler {
-            requests.increment()
-        }
+        let messages = MessageCollector()
+        await manager.setControlMessageHandler { messages.append($0) }
 
         await manager.connect(to: Self.destination)
         mockConnection.simulateState(.ready)
 
         let deadline = ContinuousClock.now + .seconds(1)
-        while requests.count == 0, ContinuousClock.now < deadline {
+        while messages.snapshot().isEmpty, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(5))
         }
-        #expect(requests.count == 1)
+        #expect(messages.snapshot() == [answer])
+    }
+
+    @Test
+    func pingsWhileConnectedAndStopsAfterDisconnect() async throws {
+        let mockConnection = MockTransportConnection(replies: [.accepted])
+        let manager = FrameStreamClient(connectionFactory: { _ in mockConnection })
+
+        await manager.connect(to: Self.destination)
+        mockConnection.simulateState(.ready)
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        let isPing = { (packet: Data) in (try? ControlMessage.decode(packet.dropFirst(4))) == .ping }
+        while !mockConnection.sentPayloads.contains(where: isPing), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(mockConnection.sentPayloads.contains(where: isPing))
+
+        await manager.disconnect()
+        let countAfterDisconnect = mockConnection.sentPayloads.count
+        try await Task.sleep(for: FrameStreamClient.keepaliveInterval * 1.5)
+        #expect(mockConnection.sentPayloads.count == countAfterDisconnect)
     }
 
     @Test
@@ -225,18 +217,11 @@ private final class MockTransportConnection: @unchecked Sendable, TransportConne
     var cancelCallCount: Int { lock.withLock { _cancelCallCount } }
     var sentPayloads: [Data] { lock.withLock { _sentPayloads } }
 
-    private let datagramFlow: MockDatagramFlow?
-
-    init(replies: [PairingReply] = [], trailingStreamData: Data = Data(), datagramFlow: MockDatagramFlow? = nil) {
+    init(replies: [PairingReply] = [], trailingStreamData: Data = Data()) {
         pendingReceive = replies.reduce(into: Data()) { buffer, reply in
             buffer.append(FramePacket.packetized(try! JSONEncoder().encode(reply)))
         }
         pendingReceive.append(trailingStreamData)
-        self.datagramFlow = datagramFlow
-    }
-
-    func openDatagramFlow() -> (any TransportDatagramFlow)? {
-        datagramFlow
     }
 
     func start(queue: DispatchQueue) {
@@ -270,37 +255,9 @@ private final class MockTransportConnection: @unchecked Sendable, TransportConne
     }
 }
 
-private final class MockDatagramFlow: @unchecked Sendable, TransportDatagramFlow {
-    let maximumDatagramSize: Int
+private final class MessageCollector: @unchecked Sendable {
     private let lock = NSLock()
-    private var _sent = [Data]()
-    private var _startCount = 0
-
-    var sent: [Data] { lock.withLock { _sent } }
-    var startCount: Int { lock.withLock { _startCount } }
-
-    init(maximumDatagramSize: Int) {
-        self.maximumDatagramSize = maximumDatagramSize
-    }
-
-    func start(queue: DispatchQueue) {
-        lock.withLock { _startCount += 1 }
-    }
-
-    func cancel() {}
-
-    func send(_ datagram: Data) {
-        lock.withLock { _sent.append(datagram) }
-    }
-
-    func receive() async throws -> Data {
-        throw NWError.posix(.ENOTCONN)
-    }
-}
-
-private final class RequestCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = 0
-    var count: Int { lock.withLock { value } }
-    func increment() { lock.withLock { value += 1 } }
+    private var messages = [ControlMessage]()
+    func append(_ message: ControlMessage) { lock.withLock { messages.append(message) } }
+    func snapshot() -> [ControlMessage] { lock.withLock { messages } }
 }

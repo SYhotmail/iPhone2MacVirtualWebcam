@@ -3,7 +3,7 @@ import CoreMedia
 import CoreMediaIO
 import OSLog
 import Synchronization
-import H264
+import Media
 
 actor VirtualCameraSinkClient {
     private let logger = Logger(subsystem: "by.sy.TCPServer", category: "virtual-camera-sink")
@@ -42,7 +42,7 @@ actor VirtualCameraSinkClient {
         lastConnectAttempt = nil
     }
 
-    func enqueue(_ sampleBuffer: VideoDecoder.SendableSampleBuffer) {
+    func enqueue(_ sampleBuffer: SendableSampleBuffer) {
         connectIfNeeded()
         guard let sinkQueue else { return }
 

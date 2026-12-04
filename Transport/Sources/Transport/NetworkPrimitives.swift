@@ -40,27 +40,6 @@ protocol TransportConnection: AnyObject, Sendable {
     func forceCancel()
     func send(content: Data?) async throws
     func receive(minimumIncompleteLength: Int, maximumLength: Int) async throws -> TransportReceiveResult
-    /// The QUIC datagram flow sharing this connection's tunnel, opened on first call.
-    /// `nil` for transports without datagrams (TCP); frames then travel on the stream.
-    func openDatagramFlow() -> (any TransportDatagramFlow)?
-}
-
-extension TransportConnection {
-    func openDatagramFlow() -> (any TransportDatagramFlow)? {
-        nil
-    }
-}
-
-/// Unreliable, unordered messages that share a QUIC connection with the control stream.
-protocol TransportDatagramFlow: AnyObject, Sendable {
-    /// Largest datagram the current path carries.
-    var maximumDatagramSize: Int { get }
-
-    func start(queue: DispatchQueue)
-    func cancel()
-    /// Queues one datagram without waiting; datagrams may be dropped.
-    func send(_ datagram: Data)
-    func receive() async throws -> Data
 }
 
 final class NWConnectionAdapter: TransportConnection {
@@ -69,8 +48,6 @@ final class NWConnectionAdapter: TransportConnection {
     private let group: NWConnectionGroup?
     /// Network.framework already started the connection (accepted QUIC streams).
     private let isStarted: Bool
-    private let datagramFlowLock = NSLock()
-    private var datagramFlow: NWDatagramFlowAdapter?
 
     init(connection: NWConnection, group: NWConnectionGroup? = nil, isStarted: Bool = false) {
         self.connection = connection
@@ -137,17 +114,7 @@ final class NWConnectionAdapter: TransportConnection {
     }
 
     private func closeTunnel() {
-        datagramFlowLock.withLock { datagramFlow }?.cancel()
         group?.cancel()
-    }
-
-    func openDatagramFlow() -> (any TransportDatagramFlow)? {
-        datagramFlowLock.withLock {
-            if datagramFlow == nil, let flow = group?.extractDatagramFlow() {
-                datagramFlow = NWDatagramFlowAdapter(connection: flow)
-            }
-            return datagramFlow
-        }
     }
 
     func send(content: Data?) async throws {
@@ -200,7 +167,7 @@ protocol TransportListener: AnyObject, Sendable {
 
 final class NWListenerAdapter: TransportListener {
     private let listener: NWListener
-    /// QUIC listeners accept whole tunnels (stream + datagram flow) instead of single streams.
+    /// QUIC listeners accept whole tunnels instead of single streams; the control stream is picked from each.
     private let acceptsQUICTunnels: Bool
     private let tunnelQueue = DispatchQueue(label: "transport.quic.tunnels")
     private var connectionHandler: (@Sendable (any TransportConnection) -> Void)?
