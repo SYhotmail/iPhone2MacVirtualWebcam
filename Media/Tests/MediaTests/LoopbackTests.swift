@@ -40,6 +40,25 @@ struct LoopbackTests {
         loop.stop()
     }
 
+    /// Noise doesn't compress, so the encoder runs at whatever the cap allows.
+    @Test(.timeLimit(.minutes(1)))
+    func videoBitrateStaysWithinTheCap() async throws {
+        let loop = Loopback()
+        loop.sender.start()
+        _ = await loop.pushFrames(until: { loop.received.count >= 10 }, timeout: .seconds(15), noise: true)
+
+        let start = try #require(await loop.sender.videoSenderStatistics())
+        let startTime = ContinuousClock.now
+        _ = await loop.pushFrames(until: { false }, timeout: .seconds(6), noise: true)
+        let end = try #require(await loop.sender.videoSenderStatistics())
+        let seconds = Double((ContinuousClock.now - startTime).components.seconds)
+        let bitrate = Double(end.bytesSent - start.bytesSent) * 8 / seconds
+
+        #expect(end.maximumBitrate == MediaConfiguration.maximumVideoBitrate)
+        #expect(bitrate <= Double(MediaConfiguration.maximumVideoBitrate) * 1.15, "Sent \(Int(bitrate)) bps")
+        loop.stop()
+    }
+
     @Test
     func sampleBufferWrapsPixelBuffer() throws {
         let pixelBuffer = try #require(makeFrame(index: 0))
@@ -90,11 +109,11 @@ private final class Loopback: @unchecked Sendable {
     }
 
     /// Pushes 30 fps frames until `condition` holds or `timeout` passes; returns what arrived.
-    func pushFrames(until condition: () -> Bool, timeout: Duration) async -> [ReceivedFrame] {
+    func pushFrames(until condition: () -> Bool, timeout: Duration, noise: Bool = false) async -> [ReceivedFrame] {
         let deadline = ContinuousClock.now + timeout
         var index = 0
         while !condition(), ContinuousClock.now < deadline {
-            if let frame = makeFrame(index: index) {
+            if let frame = makeFrame(index: index, noise: noise) {
                 sender.push(frame, timestampNs: Int64(DispatchTime.now().uptimeNanoseconds))
             }
             index += 1
@@ -117,7 +136,7 @@ private final class Collector<Element: Sendable>: @unchecked Sendable {
     func reset() { lock.withLock { elements.removeAll() } }
 }
 
-private func makeFrame(index: Int) -> CVPixelBuffer? {
+private func makeFrame(index: Int, noise: Bool = false) -> CVPixelBuffer? {
     var pixelBuffer: CVPixelBuffer?
     CVPixelBufferCreate(nil, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                         [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixelBuffer)
@@ -127,7 +146,12 @@ private func makeFrame(index: Int) -> CVPixelBuffer? {
         guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane) else { continue }
         let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane)
         for row in 0..<CVPixelBufferGetHeightOfPlane(pixelBuffer, plane) {
-            memset(base + row * bytesPerRow, plane == 0 ? Int32((row + index * 4) & 0xFF) : 128, bytesPerRow)
+            let rowStart = base + row * bytesPerRow
+            if noise {
+                arc4random_buf(rowStart, bytesPerRow)
+            } else {
+                memset(rowStart, plane == 0 ? Int32((row + index * 4) & 0xFF) : 128, bytesPerRow)
+            }
         }
     }
     CVPixelBufferUnlockBaseAddress(pixelBuffer, [])

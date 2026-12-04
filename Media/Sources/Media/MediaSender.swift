@@ -85,6 +85,27 @@ public final class MediaSender: @unchecked Sendable {
         videoSource.capturer(capturer, didCapture: frame)
     }
 
+    /// The current session's video sender: its configured bitrate cap and RTP bytes sent so far
+    /// (payload and headers, retransmissions included). For tests and diagnostics.
+    func videoSenderStatistics() async -> (maximumBitrate: Int?, bytesSent: Int)? {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                guard let session, let sender = videoTransceiver?.sender else {
+                    return continuation.resume(returning: nil)
+                }
+                let maximumBitrate = sender.parameters.encodings.first?.maxBitrateBps?.intValue
+                session.connection.statistics { report in
+                    let bytes = report.statistics.values
+                        .filter { $0.type == "outbound-rtp" && ($0.values["kind"] as? String) == "video" }
+                        .reduce(0) { total, stats in
+                            total + ["bytesSent", "headerBytesSent"].reduce(0) { $0 + ((stats.values[$1] as? NSNumber)?.intValue ?? 0) }
+                        }
+                    continuation.resume(returning: (maximumBitrate, bytes))
+                }
+            }
+        }
+    }
+
     // MARK: - Queue-confined
 
     private func offer(on session: PeerSession) {
