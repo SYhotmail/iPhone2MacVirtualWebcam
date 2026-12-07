@@ -54,6 +54,10 @@ FrontCameraContinuation/
 scripts/
   install_cam2mac_app.sh
   install_and_launch_cam2mac.sh
+  build_mac_installer.sh
+  uninstall_cam2mac.sh
+  install_cam2mac_audio_driver.sh
+  uninstall_cam2mac_audio_driver.sh
 ```
 
 ## Build and Install
@@ -96,6 +100,16 @@ Or build, install, and launch it in one step:
 ```bash
 sudo /bin/zsh scripts/install_and_launch_cam2mac.sh Cam2Mac
 ```
+
+To build a Mac installer package instead (for another Mac, or to install both pieces at once):
+
+```bash
+/bin/zsh scripts/build_mac_installer.sh
+```
+
+It writes `build/mac-installer/Cam2Mac-<version>(<build>).pkg`, which installs the Mac app into `/Applications` and the Cam2Mac Microphone driver into `/Library/Audio/Plug-Ins/HAL`, then restarts Core Audio. The package is unsigned unless `PKG_SIGN_IDENTITY` names a "Developer ID Installer" identity. Open an unsigned package with Control-click > Open, or install it with `sudo installer -pkg <package> -target /`. After installing, open the app and install the virtual camera (step 3).
+
+The same script also writes `Cam2Mac-Uninstaller-<version>(<build>).pkg`, which removes the app and the driver again. You can also remove them from Terminal with `scripts/uninstall_cam2mac.sh`. First open the app and click `Uninstall Virtual Camera`: only the app can remove the camera extension, so the uninstaller stops while the camera is still installed. Pairing data is kept.
 
 Why `/Applications` matters:
 
