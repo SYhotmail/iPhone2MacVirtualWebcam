@@ -34,6 +34,7 @@ struct EndToEndTests {
             NWConnectionAdapter(connection: NWConnection(to: destination.endpoint, using: .tcp))
         })
         let sender = MediaSender(
+            testTone: 440,
             onSignal: { message in Task { await client.send(message) } },
             onStateChanged: { _ in }
         )

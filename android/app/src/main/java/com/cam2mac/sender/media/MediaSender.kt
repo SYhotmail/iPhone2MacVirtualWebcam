@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import android.view.Surface
 import com.cam2mac.sender.transport.ControlMessage
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -19,6 +21,7 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -28,7 +31,7 @@ enum class MediaSessionState { IDLE, CONNECTING, CONNECTED, FAILED }
 
 /**
  * The phone side of the WebRTC session, like `MediaSender` in the Apple apps' Media package: it offers a
- * send-only H.264 video track and signals through [ControlMessage]s. Hand the Mac's messages to [handle] and send
+ * send-only H.264 video track and a microphone track, and signals through [ControlMessage]s. Hand the Mac's messages to [handle] and send
  * what `onSignal` produces. LAN only: no STUN or TURN, so ICE uses host candidates.
  *
  * Frames come in through [inputSurface]: draw upright, mirrored camera frames of [width] x [height] into it.
@@ -47,6 +50,9 @@ class MediaSender(
     private val factory: PeerConnectionFactory
     private val videoSource: VideoSource
     private val videoTrack: VideoTrack
+    private val audioDeviceModule: JavaAudioDeviceModule
+    private val audioSource: AudioSource
+    private val audioTrack: AudioTrack
     private val textureHelper: SurfaceTextureHelper
 
     /** Camera frames go here. */
@@ -58,12 +64,20 @@ class MediaSender(
 
     init {
         initialize(context.applicationContext)
+        // Records the voice-call input, with hardware echo cancellation and noise suppression where available.
+        audioDeviceModule = JavaAudioDeviceModule.builder(context.applicationContext)
+            .setUseHardwareAcousticEchoCanceler(true)
+            .setUseHardwareNoiseSuppressor(true)
+            .createAudioDeviceModule()
         factory = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(audioDeviceModule)
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true))
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
             .createPeerConnectionFactory()
         videoSource = factory.createVideoSource(false)
         videoTrack = factory.createVideoTrack(VIDEO_TRACK_ID, videoSource)
+        audioSource = factory.createAudioSource(MediaConstraints())
+        audioTrack = factory.createAudioTrack(AUDIO_TRACK_ID, audioSource)
         textureHelper = SurfaceTextureHelper.create("MediaSenderInput", eglBase.eglBaseContext)
         textureHelper.setTextureSize(width, height)
         textureHelper.surfaceTexture.setDefaultBufferSize(width, height)
@@ -72,14 +86,22 @@ class MediaSender(
         textureHelper.startListening { frame -> videoSource.capturerObserver.onFrameCaptured(frame) }
     }
 
-    /** Ends any current session and offers a new one. */
-    fun start() = executor.execute {
+    /**
+     * Ends any current session and offers a new one. With [sendsAudio] false (no microphone permission) the offer
+     * has video only.
+     */
+    fun start(sendsAudio: Boolean) = executor.execute {
         if (released) return@execute
         closeSession()
         onStateChanged(MediaSessionState.CONNECTING)
         val session = Session.create(this) ?: return@execute onStateChanged(MediaSessionState.FAILED)
         this.session = session
-        session.offer()
+        session.offer(sendsAudio)
+    }
+
+    /** Mutes the microphone: the audio track keeps running but sends silence. Kept across sessions. */
+    fun setMicrophoneMuted(muted: Boolean) = executor.execute {
+        if (!released) audioTrack.setEnabled(!muted)
     }
 
     fun stop() = executor.execute {
@@ -109,7 +131,10 @@ class MediaSender(
             textureHelper.dispose()
             videoTrack.dispose()
             videoSource.dispose()
+            audioTrack.dispose()
+            audioSource.dispose()
             factory.dispose()
+            audioDeviceModule.release()
             eglBase.release()
         }
         executor.shutdown()
@@ -143,13 +168,12 @@ class MediaSender(
             }
         }
 
-        fun offer() {
-            val transceiver = connection.addTransceiver(
-                sender.videoTrack,
-                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY),
-            ) ?: return fail("add the video track")
+        fun offer(sendsAudio: Boolean) {
+            val sendOnly = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+            val transceiver = connection.addTransceiver(sender.videoTrack, sendOnly) ?: return fail("add the video track")
             preferH264(transceiver)
             this.transceiver = transceiver
+            if (sendsAudio && connection.addTransceiver(sender.audioTrack, sendOnly) == null) return fail("add the audio track")
             connection.createOffer(observer("create the offer") { description ->
                 connection.setLocalDescription(observer("set the local description") {
                     sender.onSignal(ControlMessage.Offer(description!!.description))
@@ -258,6 +282,7 @@ class MediaSender(
     private companion object {
         const val TAG = "MediaSender"
         const val VIDEO_TRACK_ID = "camera"
+        const val AUDIO_TRACK_ID = "microphone"
         /** `MediaConfiguration` in the Apple apps. */
         const val MINIMUM_VIDEO_BITRATE = 2_000_000
         const val MAXIMUM_VIDEO_BITRATE = 6_000_000

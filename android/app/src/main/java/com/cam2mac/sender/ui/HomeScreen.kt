@@ -131,6 +131,14 @@ fun HomeScreen(viewModel: SenderViewModel, mac: PairedMac?, inPictureInPicture: 
     val isPreviewVisible by viewModel.isPreviewVisible.collectAsStateWithLifecycle()
     var cameraError by remember { mutableStateOf<String?>(null) }
     var isFullScreen by remember { mutableStateOf(false) }
+    var hasMicrophone by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+    }
+    val requestMicrophone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasMicrophone = it }
+    // Without the permission the button asks for it; a running stream picks it up with its next session.
+    fun toggleMicrophone() {
+        if (hasMicrophone) viewModel.toggleMicrophone() else requestMicrophone.launch(Manifest.permission.RECORD_AUDIO)
+    }
 
     // The camera follows the view model's lifecycle, which outlives a stopped activity while streaming. It rebinds
     // when the camera or the size changes.
@@ -150,14 +158,22 @@ fun HomeScreen(viewModel: SenderViewModel, mac: PairedMac?, inPictureInPicture: 
     }
     LaunchedEffect(Unit) { viewModel.checkAutoStart() }
 
-    // Shows the streaming notification on Android 13+; streaming works without it.
-    val requestNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+    // Asked before a stream starts: the microphone (the stream carries video only without it) and, on Android 13+,
+    // the streaming notification. Streaming starts whatever the answers.
+    val requestPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        hasMicrophone = it[Manifest.permission.RECORD_AUDIO] ?: hasMicrophone
         viewModel.toggleStreaming()
     }
     fun toggleStreaming() {
-        val needsPermission = mac != null && !isStreaming && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        if (needsPermission) requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS) else viewModel.toggleStreaming()
+        val missing = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+        if (mac != null && !isStreaming && missing.isNotEmpty()) {
+            requestPermissions.launch(missing.toTypedArray())
+        } else {
+            viewModel.toggleStreaming()
+        }
     }
 
     val display = displayStatus(mac, status, isStreaming)
@@ -182,7 +198,16 @@ fun HomeScreen(viewModel: SenderViewModel, mac: PairedMac?, inPictureInPicture: 
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            Header(palette, display, settings.camera.title, settings.streamSize, isPreviewVisible, viewModel)
+            Header(
+                palette, display, settings.camera.title, settings.streamSize, isPreviewVisible, viewModel,
+                microphoneTitle = when {
+                    !hasMicrophone -> "Mic Off"
+                    settings.microphoneMuted -> "Muted"
+                    else -> "Mic On"
+                },
+                microphoneOn = hasMicrophone && !settings.microphoneMuted,
+                onToggleMicrophone = ::toggleMicrophone,
+            )
             AnimatedVisibility(isPreviewVisible) {
                 PreviewCard(viewModel, display, summary, onFullScreen = { isFullScreen = true })
             }
@@ -214,6 +239,9 @@ private fun Header(
     streamSize: StreamSize,
     isPreviewVisible: Boolean,
     viewModel: SenderViewModel,
+    microphoneTitle: String,
+    microphoneOn: Boolean,
+    onToggleMicrophone: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.Top) {
@@ -244,6 +272,12 @@ private fun Header(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ChipLabel(palette, "Camera", R.drawable.ic_photo_camera)
                 FieldButton(palette, cameraTitle, leading = Icons.Default.Refresh, onClick = viewModel::toggleCamera)
+                FieldButton(
+                    palette,
+                    microphoneTitle,
+                    leadingDrawable = if (microphoneOn) R.drawable.ic_mic else R.drawable.ic_mic_off,
+                    onClick = onToggleMicrophone,
+                )
             }
             Spacer(Modifier.weight(1f))
             Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -302,6 +336,7 @@ private fun FieldButton(
     title: String,
     leading: ImageVector? = null,
     trailing: ImageVector? = null,
+    @DrawableRes leadingDrawable: Int? = null,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(18.dp)
@@ -312,6 +347,10 @@ private fun FieldButton(
     ) {
         if (leading != null) {
             Icon(leading, contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(6.dp))
+        }
+        if (leadingDrawable != null) {
+            Icon(painterResource(leadingDrawable), contentDescription = null, tint = palette.primaryText, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(6.dp))
         }
         Text(title, color = palette.primaryText, fontSize = 17.sp)

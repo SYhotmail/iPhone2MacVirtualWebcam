@@ -34,6 +34,17 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
     let connectionStatusPublisher = CurrentValueSubject<ConnectionStatus, Never>(.idle)
     let isStreamingRequestedPublisher = CurrentValueSubject<Bool, Never>(false)
 
+    /// Sends silence instead of the microphone; kept across sessions.
+    var isMicrophoneMuted: Bool {
+        get { mediaSender.isMicrophoneMuted }
+        set { mediaSender.isMicrophoneMuted = newValue }
+    }
+
+    /// Without microphone access the offer carries video only.
+    static var hasMicrophoneAccess: Bool {
+        AVAudioApplication.shared.recordPermission == .granted
+    }
+
     var session: AVCaptureSession {
         captureSessionManager.session
     }
@@ -79,7 +90,7 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
                 self?.connectionStatusPublisher.value = status
                 switch status {
                 case .connected:
-                    self?.mediaSender.start()
+                    self?.mediaSender.start(sendsAudio: Self.hasMicrophoneAccess)
                 case .failed:
                     self?.handleConnectionFailure()
                 case .idle, .connecting, .rejected:
@@ -118,6 +129,10 @@ final class CameraStreamer: NSObject, @unchecked Sendable, AVCaptureVideoDataOut
         cancelPendingReconnect()
 
         Task {
+            // Asks once, before the first offer, so the first session already carries audio.
+            if AVAudioApplication.shared.recordPermission == .undetermined {
+                _ = await AVAudioApplication.requestRecordPermission()
+            }
             await streamClient.connect(to: destination)
         }
         return preparePreview(position: position, preset: preset)

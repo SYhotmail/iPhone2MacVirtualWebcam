@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import AVFAudio
 import Combine
 import CoreMedia
 import Foundation
@@ -33,6 +34,10 @@ final class ServerManager: @unchecked Sendable {
     private let hasMarkedStreaming = Mutex(false)
     /// The last decoded frame size, logged when it changes (WebRTC may adapt it).
     private let lastFrameSize = Mutex(CGSize.zero)
+    /// Loudest phone-microphone sample since the meter last read it, and whether any audio arrived.
+    private let audioMeter = Mutex((peak: Float(0), hasAudio: false))
+    /// Set once the current sender's first audio buffer arrived (logged once per stream).
+    private let hasLoggedAudio = Mutex(false)
     let queue = DispatchQueue(label: "videoeffect.queue")
     private let frameProcessingStateQueue = DispatchQueue(label: "server.frame-processing.state")
     private var frameProcessingState = FrameProcessingState()
@@ -67,6 +72,16 @@ final class ServerManager: @unchecked Sendable {
             },
             onFrame: { [weak self] pixelBuffer in
                 self?.handleReceivedFrame(pixelBuffer)
+            },
+            onAudio: { [weak self] buffer in
+                guard let self else { return }
+                let peak = buffer.peakLevel
+                audioMeter.withLock { meter in
+                    meter = (max(meter.peak, peak), true)
+                }
+                if hasLoggedAudio.withLock({ logged in defer { logged = true }; return !logged }) {
+                    debugPrint("🎙️ Receiving \(Int(buffer.format.sampleRate)) Hz audio")
+                }
             }
         )
     }
@@ -135,6 +150,20 @@ final class ServerManager: @unchecked Sendable {
     var pairedClientsPublisher: AnyPublisher<[PairedClient], Never> {
         pairingAuthority.clientsSubject
             .onMainAnyPublisher()
+    }
+
+    /// The phone microphone's peak level (0...1) ten times a second; nil while no audio arrives.
+    var audioLevelPublisher: AnyPublisher<Float?, Never> {
+        Timer.publish(every: 0.1, on: .main, in: .common)
+            .autoconnect()
+            .map { [weak self] _ in
+                self?.audioMeter.withLock { meter in
+                    defer { meter = (0, false) }
+                    return meter.hasAudio ? meter.peak : nil
+                }
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
     }
 
     var connectedPublisher: AnyPublisher<Bool, Never> {
@@ -269,6 +298,7 @@ final class ServerManager: @unchecked Sendable {
     private func handleStreamUnavailable() {
         mediaReceiver.stop()
         hasMarkedStreaming.withLock { $0 = false }
+        hasLoggedAudio.withLock { $0 = false }
         clearPendingDecodedFrames()
     }
     

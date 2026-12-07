@@ -20,7 +20,7 @@ Main pieces:
 Two layers:
 
 - **Control channel:** `QUIC` over `Network.framework`, certificate-based TLS, private ALPN `camera-lan-stream`. One QUIC connection ("tunnel") per session, modeled as an `NWConnectionGroup` with `NWMultiplexGroup`, with one bidirectional stream carrying the pairing hello/reply and then JSON `ControlMessage`s (`FramePacket` framing).
-- **Media:** WebRTC (libwebrtc M150: LiveKit `webrtc-xcframework` on Apple, `io.github.webrtc-sdk:android` on Android). The phone offers a send-only H.264 video track; the Mac answers. Offer, answer and ICE candidates travel as `ControlMessage`s over the paired control stream, so the DTLS fingerprints in the SDP are only ever exchanged with the pinned Mac.
+- **Media:** WebRTC (libwebrtc M150: LiveKit `webrtc-xcframework` on Apple, `io.github.webrtc-sdk:android` on Android). The phone offers a send-only H.264 video track and a send-only Opus microphone track; the Mac answers. Offer, answer and ICE candidates travel as `ControlMessage`s over the paired control stream, so the DTLS fingerprints in the SDP are only ever exchanged with the pinned Mac.
 
 Important implications:
 
@@ -29,7 +29,10 @@ Important implications:
 - LAN only: `iceServers` is empty (no STUN/TURN), so ICE uses host candidates. Networks with client isolation block media.
 - H.264, not H.265: H.265 decodes unreliably in this WebRTC build (see `Spikes/WebRTCLoopback/README.md`).
 - The video sender uses `degradationPreference = maintainResolution` and a 2–6 Mbps bitrate range, set after the answer is applied; without the floor WebRTC starts at 480×270.
-- On the Mac the audio device module runs in manual rendering mode, so nothing plays on its speakers.
+- On the Mac the audio device module runs in manual rendering mode, so nothing plays on its speakers. `MediaReceiver`'s `onAudio` gets the phone's decoded PCM (48 kHz mono Int16, 10 ms buffers); the receiver UI shows its level.
+- Microphone audio is optional: without microphone permission the phone offers video only. Mute keeps the audio track and sends silence (`isMicrophoneMuted` on iOS, `setMicrophoneMuted` on Android).
+- On iOS the `.audioEngine` audio device module doesn't manage `AVAudioSession`: `SenderAudioEngine` (Media) sets `.playAndRecord`/`.videoChat` and activates the session when the engine starts recording, and deactivates it when the engine stops. Nothing else in the app should activate or deactivate the session. Tests replace the microphone with a 440 Hz tone (`MediaSender(testTone:)`), so `swift test` needs no microphone access.
+- On Android `StreamingService` claims the `microphone` foreground-service type only when `RECORD_AUDIO` is granted (claiming it without the permission throws).
 - Keep receiver `LKRTCVideoTrack` objects alive: the ObjC wrapper removes its renderers when deallocated.
 - The sender pings every 1 s (`ControlMessage.ping`); the server closes an authenticated connection that is silent for 5 s (`FrameStreamServer.authenticatedInactivityTimeout`).
 - Each authenticated control connection starts a new WebRTC session (new offer). When WebRTC fails or doesn't connect within 10 s, the phone drops the control connection and reconnects.

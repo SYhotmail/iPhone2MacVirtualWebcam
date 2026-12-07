@@ -28,6 +28,8 @@ final class ConnectViewModel {
     private(set) var backgroundImage: NSImage?
     private(set) var advertisedServiceName: String?
     private(set) var pairedClients = [PairedClient]()
+    /// The phone microphone's peak level, 0...1; nil while the phone sends no audio.
+    private(set) var microphoneLevel: Float?
     /// Non-nil while the pairing QR sheet is shown.
     var pairingInvitation: PairingInvitation?
 
@@ -498,6 +500,12 @@ final class ConnectViewModel {
             }
             .store(in: &cancellables)
         
+        manager.audioLevelPublisher
+            .sink { [unowned self] level in
+                self.microphoneLevel = level
+            }
+            .store(in: &cancellables)
+
         manager.advertisedServiceNamePublisher
             .sink { [unowned self] name in
                 self.advertisedServiceName = name

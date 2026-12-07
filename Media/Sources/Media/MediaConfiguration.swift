@@ -4,6 +4,7 @@ import Foundation
 /// WebRTC settings both apps share. LAN only: no STUN or TURN, so ICE uses host candidates.
 enum MediaConfiguration {
     static let videoTrackID = "camera"
+    static let audioTrackID = "microphone"
     /// A floor keeps the encoder at full resolution from the first frame instead of ramping up
     /// from 480×270 while bandwidth estimation warms up (Phase 0 spike).
     static let minimumVideoBitrate = 2_000_000

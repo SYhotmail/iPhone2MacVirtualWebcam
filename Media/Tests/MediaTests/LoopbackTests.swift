@@ -1,3 +1,4 @@
+import AVFAudio
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -6,7 +7,8 @@ import Transport
 @testable import Media
 
 /// A sender and a receiver in one process, signaling through `ControlMessage` round trips
-/// (encoded and decoded, as on the wire), with synthetic 720p camera frames.
+/// (encoded and decoded, as on the wire), with synthetic 720p camera frames and a 440 Hz tone
+/// in place of the microphone.
 @Suite("Media loopback", .serialized)
 struct LoopbackTests {
     @Test(.timeLimit(.minutes(1)))
@@ -59,6 +61,63 @@ struct LoopbackTests {
         loop.stop()
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func microphoneAudioReachesReceiver() async throws {
+        let loop = Loopback()
+        loop.sender.start()
+
+        _ = await loop.pushFrames(until: { loop.audio.count >= 100 }, timeout: .seconds(15))
+
+        let buffers = loop.audio.snapshot()
+        #expect(buffers.count >= 100, "Got \(buffers.count) audio buffers")
+        // Opus is lossy; the tone is sent at 0.3.
+        let peak = buffers.suffix(50).map(\.peak).max() ?? 0
+        #expect(peak > 0.2 && peak < 0.4, "Peak \(peak)")
+        #expect(buffers.last?.sampleRate == 48_000)
+        loop.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func mutedMicrophoneSendsSilence() async throws {
+        let loop = Loopback()
+        loop.sender.start()
+        _ = await loop.pushFrames(until: { loop.audio.count >= 50 }, timeout: .seconds(15))
+
+        loop.sender.isMicrophoneMuted = true
+        try await Task.sleep(for: .milliseconds(300))
+        loop.audio.reset()
+        _ = await loop.pushFrames(until: { loop.audio.count >= 50 }, timeout: .seconds(15))
+
+        #expect(loop.sender.isMicrophoneMuted)
+        #expect((loop.audio.snapshot().map(\.peak).max() ?? 1) < 0.01)
+        loop.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func videoOnlyOfferStillStreams() async throws {
+        let loop = Loopback()
+        loop.sender.start(sendsAudio: false)
+
+        let frames = await loop.pushFrames(until: { loop.received.count >= 10 }, timeout: .seconds(15))
+
+        #expect(frames.count >= 10)
+        #expect(loop.audio.count == 0)
+        loop.stop()
+    }
+
+    @Test
+    func peakLevelReadsInt16AndFloatBuffers() throws {
+        let int16 = try #require(AVAudioPCMBuffer(pcmFormat: AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: false)!, frameCapacity: 4))
+        int16.frameLength = 4
+        int16.int16ChannelData![0].update(from: [0, 1000, -16384, 200], count: 4)
+        #expect(abs(int16.peakLevel - 0.5) < 0.001)
+
+        let float = try #require(AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!, frameCapacity: 2))
+        float.frameLength = 2
+        float.floatChannelData![1].update(from: [0.1, -0.7], count: 2)
+        #expect(abs(float.peakLevel - 0.7) < 0.001)
+    }
+
     @Test
     func sampleBufferWrapsPixelBuffer() throws {
         let pixelBuffer = try #require(makeFrame(index: 0))
@@ -74,8 +133,14 @@ private struct ReceivedFrame: Sendable {
     let ioSurface: Bool
 }
 
+private struct ReceivedAudio: Sendable {
+    let peak: Float
+    let sampleRate: Double
+}
+
 private final class Loopback: @unchecked Sendable {
     let received = Collector<ReceivedFrame>()
+    let audio = Collector<ReceivedAudio>()
     private let senderStateLog = Collector<MediaSessionState>()
     private let receiverStateLog = Collector<MediaSessionState>()
     private(set) var sender: MediaSender!
@@ -95,9 +160,13 @@ private final class Loopback: @unchecked Sendable {
                     format: CVPixelBufferGetPixelFormatType(buffer),
                     ioSurface: CVPixelBufferGetIOSurface(buffer) != nil
                 ))
+            },
+            onAudio: { [audio] buffer in
+                audio.append(ReceivedAudio(peak: buffer.peakLevel, sampleRate: buffer.format.sampleRate))
             }
         )
         sender = MediaSender(
+            testTone: 440,
             onSignal: { [weak self] message in self?.receiver.handle(Self.wire(message)) },
             onStateChanged: { [senderStateLog] in senderStateLog.append($0) }
         )

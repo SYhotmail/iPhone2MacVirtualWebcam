@@ -1,6 +1,8 @@
 package com.cam2mac.sender.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -162,6 +165,11 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleMicrophone() = updateSettings { it.copy(microphoneMuted = !it.microphoneMuted) }
+
+    private fun hasMicrophonePermission() =
+        getApplication<Application>().checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
     fun setAutoStart(enabled: Boolean) = updateSettings { it.copy(autoStart = enabled) }
     fun setManualHost(host: String) = updateSettings { it.copy(manualHost = host.trim()) }
     fun setManualPort(port: String) = updateSettings { it.copy(manualPort = port.filter(Char::isDigit).take(5)) }
@@ -223,6 +231,9 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
             }
             this@SenderViewModel.media = media
             renderer.setEncoderSurface(media.inputSurface, media.width, media.height)
+            launch {
+                settingsStore.settings.map { it.microphoneMuted }.distinctUntilChanged().collect(media::setMicrophoneMuted)
+            }
 
             val client = FrameStreamClient(
                 candidates = { candidates(mac.serviceName, settings) },
@@ -246,7 +257,7 @@ class SenderViewModel(application: Application) : AndroidViewModel(application) 
                     when (status) {
                         is StreamStatus.Failed -> return@collect fail(status.reason)
                         // Each authenticated connection offers a new WebRTC session.
-                        StreamStatus.Streaming -> media.start()
+                        StreamStatus.Streaming -> media.start(sendsAudio = hasMicrophonePermission())
                         else -> media.stop()
                     }
                     _status.value = status
