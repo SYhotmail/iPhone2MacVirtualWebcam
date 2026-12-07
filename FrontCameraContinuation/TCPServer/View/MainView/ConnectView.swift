@@ -683,7 +683,7 @@ struct ConnectView: View {
                 .foregroundStyle(viewModel.isMicrophoneDriverInstalled ? palette.successColor : palette.cautionColor)
                 .help(viewModel.isMicrophoneDriverInstalled
                       ? "Other apps can record the phone from the \"Cam2Mac Microphone\" input."
-                      : "Install the Cam2Mac Microphone to use the phone in other apps: run sh AudioDriver/install.sh from the project folder (asks for an administrator password).")
+                      : "Install the Cam2Mac Microphone to use the phone in other apps: run sh scripts/install_cam2mac_audio_driver.sh from the project folder (asks for an administrator password).")
         }
         .padding(.horizontal, ConnectViewLayout.inputPadding)
         .padding(.vertical, 10)
