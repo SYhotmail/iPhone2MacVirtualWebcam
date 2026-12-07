@@ -49,8 +49,8 @@ class CameraPipeline(
                         if (info.hasCameraTransform()) {
                             // The camera wrote its orientation into the SurfaceTexture transform: frames come out
                             // upright for portrait, and mirrored for the front camera. The activity is locked to
-                            // portrait, so nothing is left to rotate.
-                            renderer.setTransform(rotationDegrees = 0, mirror = false)
+                            // portrait, so nothing is left to rotate, but the crop must use the upright shape.
+                            renderer.setTransform(rotationDegrees = 0, mirror = false, rotatedByTexture = true)
                         } else {
                             // Mirror the front camera like a mirror (and the iPhone app); the back camera as is.
                             renderer.setTransform(info.rotationDegrees, mirror = facing == CameraFacing.FRONT)

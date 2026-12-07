@@ -31,6 +31,8 @@ final class ServerManager: @unchecked Sendable {
     private var mediaReceiver: MediaReceiver!
     /// Set once the current sender's first frame arrived, so the server keeps other senders out.
     private let hasMarkedStreaming = Mutex(false)
+    /// The last decoded frame size, logged when it changes (WebRTC may adapt it).
+    private let lastFrameSize = Mutex(CGSize.zero)
     let queue = DispatchQueue(label: "videoeffect.queue")
     private let frameProcessingStateQueue = DispatchQueue(label: "server.frame-processing.state")
     private var frameProcessingState = FrameProcessingState()
@@ -76,6 +78,10 @@ final class ServerManager: @unchecked Sendable {
         }
         if isFirstFrame {
             Task { await streamServer.markStreaming() }
+        }
+        let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+        if lastFrameSize.withLock({ last in defer { last = size }; return last != size }) {
+            debugPrint("🎞️ Receiving \(Int(size.width))x\(Int(size.height)) frames")
         }
         guard let sampleBuffer = SendableSampleBuffer(pixelBuffer: pixelBuffer) else { return }
         enqueueLatestDecodedFrame(sampleBuffer.value)

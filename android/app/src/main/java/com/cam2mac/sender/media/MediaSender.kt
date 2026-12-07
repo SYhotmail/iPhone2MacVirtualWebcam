@@ -219,7 +219,7 @@ class MediaSender(
                 encoding.minBitrateBps = MINIMUM_VIDEO_BITRATE
                 encoding.maxBitrateBps = MAXIMUM_VIDEO_BITRATE
             }
-            rtpSender.parameters = parameters
+            if (!rtpSender.setParameters(parameters)) Log.w(TAG, "WebRTC rejected the video sender parameters")
         }
 
         // PeerConnection.Observer (WebRTC's signaling thread)

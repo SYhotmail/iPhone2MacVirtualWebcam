@@ -51,6 +51,7 @@ class GlFrameRenderer {
     private var cameraHeight = 0
     private var rotationDegrees = 0
     private var mirror = true
+    private var rotatedByTexture = false
     @Volatile private var previewSource: Surface? = null
     private var released = false
     private var encoder: Target? = null
@@ -74,12 +75,14 @@ class GlFrameRenderer {
 
     /**
      * How to orient camera buffers: the clockwise rotation that makes them upright, and whether to mirror them.
-     * Both are left to the SurfaceTexture transform when the camera already wrote its orientation into it.
+     * Both are left to the SurfaceTexture transform when the camera already wrote its orientation into it
+     * ([rotatedByTexture]); the crop then uses the upright shape, not the buffer's.
      */
-    fun setTransform(rotationDegrees: Int, mirror: Boolean) {
+    fun setTransform(rotationDegrees: Int, mirror: Boolean, rotatedByTexture: Boolean = false) {
         runOnGlThread {
             this.rotationDegrees = rotationDegrees
             this.mirror = mirror
+            this.rotatedByTexture = rotatedByTexture
         }
     }
 
@@ -216,7 +219,9 @@ class GlFrameRenderer {
         EGL14.eglMakeCurrent(display, target.surface, target.surface, context)
         GLES20.glViewport(0, 0, target.width, target.height)
         orientationMatrix(
-            orientMatrix, rotationDegrees, mirror, cameraWidth, cameraHeight, target.width.toFloat() / target.height
+            orientMatrix, rotationDegrees, mirror, cameraWidth, cameraHeight, target.width.toFloat() / target.height,
+            // The activity is portrait-only, so the texture turns a landscape sensor buffer upright.
+            textureTurnsSideways = rotatedByTexture && cameraWidth > cameraHeight,
         )
         Matrix.multiplyMM(texMatrix, 0, stMatrix, 0, orientMatrix, 0)
 
@@ -237,7 +242,8 @@ class GlFrameRenderer {
         /**
          * Column-major matrix mapping output texture coordinates (GL convention, y up) to camera buffer coordinates:
          * mirror horizontally, center-crop the upright image to [outputAspect], then undo the camera's clockwise
-         * [rotationDegrees].
+         * [rotationDegrees]. [textureTurnsSideways]: the SurfaceTexture transform (applied after this matrix)
+         * already turns the buffer a quarter turn, so the upright image has the buffer's sides swapped.
          */
         fun orientationMatrix(
             out: FloatArray,
@@ -246,12 +252,13 @@ class GlFrameRenderer {
             bufferWidth: Int,
             bufferHeight: Int,
             outputAspect: Float,
+            textureTurnsSideways: Boolean = false,
         ) {
             val quarterTurns = ((rotationDegrees / 90) % 4 + 4) % 4
             val radians = Math.toRadians(quarterTurns * 90.0)
             val c = cos(radians).roundToInt().toFloat()
             val s = sin(radians).roundToInt().toFloat()
-            val sideways = quarterTurns % 2 == 1
+            val sideways = (quarterTurns % 2 == 1) != textureTurnsSideways
             val contentAspect = when {
                 bufferWidth <= 0 || bufferHeight <= 0 -> outputAspect
                 sideways -> bufferHeight.toFloat() / bufferWidth
