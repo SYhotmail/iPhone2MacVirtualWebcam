@@ -13,8 +13,8 @@ android {
         applicationId = "com.cam2mac.sender"
         minSdk = 29
         targetSdk = 36
-        versionCode = 27
-        versionName = "1.7.1"
+        versionCode = 28
+        versionName = "1.7.2"
     }
 
     buildTypes {
