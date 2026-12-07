@@ -15,7 +15,7 @@ The project contains:
 3. Run `Cam2Camera` on your iPhone.
 4. Use the LAN IP address and port shown in the Mac app, then enter them in the iPhone app (if they don't match)
 5. Start streaming from the iPhone.
-6. Select the virtual camera(Remote Camera) in Zoom, Meet, QuickTime, or another camera app on macOS.
+6. Select the virtual camera ("Cam2Mac Camera") in Zoom, Meet, QuickTime, or another camera app on macOS.
 
 ### Virtual Camera Architecture
 
