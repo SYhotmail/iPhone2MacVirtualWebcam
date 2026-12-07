@@ -677,12 +677,20 @@ struct ConnectView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(palette.primaryText)
                 .fixedSize()
+
+            Image(systemName: viewModel.isMicrophoneDriverInstalled ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(viewModel.isMicrophoneDriverInstalled ? palette.successColor : palette.cautionColor)
+                .help(viewModel.isMicrophoneDriverInstalled
+                      ? "Other apps can record the phone from the \"Cam2Mac Microphone\" input."
+                      : "Install the Cam2Mac Microphone to use the phone in other apps: run sh AudioDriver/install.sh from the project folder (asks for an administrator password).")
         }
         .padding(.horizontal, ConnectViewLayout.inputPadding)
         .padding(.vertical, 10)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Phone microphone")
-        .accessibilityValue(level == nil ? "No audio" : "\(Int(fraction * 100)) percent")
+        .accessibilityValue((level == nil ? "No audio" : "\(Int(fraction * 100)) percent")
+                            + (viewModel.isMicrophoneDriverInstalled ? ", Cam2Mac Microphone installed" : ", Cam2Mac Microphone not installed"))
     }
 
     private func statusItem(title: String,

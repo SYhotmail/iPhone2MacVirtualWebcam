@@ -13,6 +13,7 @@ Main pieces:
 - `FrontCameraContinuation/TCPServer`: macOS receiver app
 - `FrontCameraContinuation/VirtualCameraExtension`: CoreMediaIO virtual camera extension
 - `Transport`: shared networking/transport package (pairing and the QUIC control channel)
+- `AudioDriver`: the "Cam2Mac Microphone" virtual microphone (a Core Audio AudioServerPlugIn in C, built and installed with its shell scripts)
 - `Media`: shared WebRTC package (`MediaSender` on the iPhone, `MediaReceiver` on the Mac), built on LiveKit's `webrtc-xcframework`
 
 ## Current Transport Design
@@ -32,6 +33,7 @@ Important implications:
 - On the Mac the audio device module runs in manual rendering mode, so nothing plays on its speakers. `MediaReceiver`'s `onAudio` gets the phone's decoded PCM (48 kHz mono Int16, 10 ms buffers); the receiver UI shows its level.
 - Microphone audio is optional: without microphone permission the phone offers video only. Mute keeps the audio track and sends silence (`isMicrophoneMuted` on iOS, `setMicrophoneMuted` on Android).
 - On iOS the `.audioEngine` audio device module doesn't manage `AVAudioSession`: `SenderAudioEngine` (Media) sets `.playAndRecord`/`.videoChat` and activates the session when the engine starts recording, and deactivates it when the engine stops. Nothing else in the app should activate or deactivate the session. Tests replace the microphone with a 440 Hz tone (`MediaSender(testTone:)`), so `swift test` needs no microphone access.
+- The virtual microphone (`AudioDriver/Cam2MacAudio.c`) publishes two devices sharing one ring buffer: the visible input "Cam2Mac Microphone" and a hidden output "Cam2Mac Microphone Feed". The Mac app plays the phone's audio into the feed (`TCPServer/Model/MicrophoneFeed.swift`, 30–150 ms FIFO), so there is no IPC and the sandboxed app needs no entitlement. Both devices run on one 48 kHz clock anchored at driver load; each ring slot stores its sample time, so the microphone reads silence when nothing was written for that time. Install with `AudioDriver/install.sh` (admin password, restarts coreaudiod), remove with `uninstall.sh`, check with `swift AudioDriver/loopback-test.swift` (or `--record` while a phone streams). macOS may make the new input the default when it first appears.
 - On Android `StreamingService` claims the `microphone` foreground-service type only when `RECORD_AUDIO` is granted (claiming it without the permission throws).
 - Keep receiver `LKRTCVideoTrack` objects alive: the ObjC wrapper removes its renderers when deallocated.
 - The sender pings every 1 s (`ControlMessage.ping`); the server closes an authenticated connection that is silent for 5 s (`FrameStreamServer.authenticatedInactivityTimeout`).

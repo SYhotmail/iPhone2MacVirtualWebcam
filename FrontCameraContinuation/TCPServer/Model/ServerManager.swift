@@ -26,6 +26,8 @@ final class ServerManager: @unchecked Sendable {
     private let sinkClient = VirtualCameraSinkClient()
     private let frameConverter = VirtualCameraSampleBufferConverter()
     private let blurProcessor = BackgroundBlurMetalRenderer()
+    /// Plays the phone's microphone into the Cam2Mac Microphone driver, when installed.
+    private let microphoneFeed = MicrophoneFeed()
     private var decodedFrameCancellable: Task<Void,Never>?
     private var _sharedFrameProvider: AnyPublisher<CMSampleBuffer, Never>!
     private let processedFramePublisher = PassthroughSubject<CMSampleBuffer, Never>()
@@ -75,6 +77,7 @@ final class ServerManager: @unchecked Sendable {
             },
             onAudio: { [weak self] buffer in
                 guard let self else { return }
+                microphoneFeed.enqueue(buffer)
                 let peak = buffer.peakLevel
                 audioMeter.withLock { meter in
                     meter = (max(meter.peak, peak), true)
@@ -299,6 +302,7 @@ final class ServerManager: @unchecked Sendable {
         mediaReceiver.stop()
         hasMarkedStreaming.withLock { $0 = false }
         hasLoggedAudio.withLock { $0 = false }
+        microphoneFeed.stop()
         clearPendingDecodedFrames()
     }
     
@@ -308,6 +312,8 @@ final class ServerManager: @unchecked Sendable {
         }
         
         mediaReceiver.stop()
+        microphoneFeed.stop()
+        hasLoggedAudio.withLock { $0 = false }
         Task {
             await stopCore()
         }
