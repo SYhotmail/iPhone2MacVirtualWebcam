@@ -107,7 +107,7 @@ struct ConnectView: View {
     private var headerCard: some View {
         HStack(alignment: .top, spacing: ConnectViewLayout.headerSpacing) {
             VStack(alignment: .leading, spacing: ConnectViewLayout.textStackSpacing) {
-                Text("Remote Camera Receiver")
+                Text("Cam2Mac Receiver")
                     .font(.title.weight(.bold))
                     .fontDesign(.rounded)
                     .foregroundStyle(palette.primaryText)
