@@ -108,6 +108,13 @@ xcodebuild -project FrontCameraContinuation/FrontCameraContinuation.xcodeproj -s
 xcodebuild -project FrontCameraContinuation/FrontCameraContinuation.xcodeproj -scheme FrontCameraContinuation -configuration Debug -destination 'generic/platform=iOS' build
 ```
 
+Mac installer package (app into `/Applications`, microphone driver into `/Library/Audio/Plug-Ins/HAL`):
+
+```bash
+scripts/build_mac_installer.sh   # writes build/mac-installer/Cam2Mac-<version>(<build>).pkg and Cam2Mac-Uninstaller-….pkg
+scripts/uninstall_cam2mac.sh     # what the uninstaller runs; needs the camera extension removed from the app first
+```
+
 Notes:
 
 - macOS system extension behavior is more reliable when the built Mac app lives in `/Applications`.
