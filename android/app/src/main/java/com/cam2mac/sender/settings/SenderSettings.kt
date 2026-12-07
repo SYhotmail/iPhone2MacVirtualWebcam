@@ -19,6 +19,8 @@ data class StreamSettings(
     /** Connects here instead of finding the Mac through Bonjour when not blank. */
     val manualHost: String = "",
     val manualPort: String = "",
+    /** Sends silence instead of the microphone. */
+    val microphoneMuted: Boolean = false,
 )
 
 private val Context.settingsDataStore by preferencesDataStore(name = "settings")
@@ -36,6 +38,7 @@ class SenderSettings(context: Context) {
             preferences[Keys.AUTO_START] = new.autoStart
             preferences[Keys.HOST] = new.manualHost
             preferences[Keys.PORT] = new.manualPort
+            preferences[Keys.MICROPHONE_MUTED] = new.microphoneMuted
         }
     }
 
@@ -45,6 +48,7 @@ class SenderSettings(context: Context) {
         autoStart = this[Keys.AUTO_START] ?: false,
         manualHost = this[Keys.HOST] ?: "",
         manualPort = this[Keys.PORT] ?: "",
+        microphoneMuted = this[Keys.MICROPHONE_MUTED] ?: false,
     )
 
     private object Keys {
@@ -53,5 +57,6 @@ class SenderSettings(context: Context) {
         val AUTO_START = booleanPreferencesKey("auto_start")
         val HOST = stringPreferencesKey("manual_host")
         val PORT = stringPreferencesKey("manual_port")
+        val MICROPHONE_MUTED = booleanPreferencesKey("microphone_muted")
     }
 }

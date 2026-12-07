@@ -18,7 +18,6 @@ class QuicTestReceiver(identity: TestIdentity = TestIdentity()) : AutoCloseable 
     /** One accepted connection with what the client sent on it. */
     class Peer(val connection: QuicConnection) {
         val streams = LinkedBlockingQueue<QuicStream>()
-        val datagrams = LinkedBlockingQueue<ByteArray>()
         @Volatile private var control: QuicStream? = null
 
         /** The control stream: the first stream the client opened. Set for peers returned by [accept]. */
@@ -56,7 +55,6 @@ class QuicTestReceiver(identity: TestIdentity = TestIdentity()) : AutoCloseable 
             registerApplicationProtocol("camera-lan-stream", object : ApplicationProtocolConnectionFactory {
                 override fun createConnection(protocol: String, connection: QuicConnection): ApplicationProtocolConnection {
                     val peer = Peer(connection)
-                    connection.setDatagramHandler { peer.datagrams.put(it) }
                     peers.put(peer)
                     return object : ApplicationProtocolConnection {
                         override fun acceptPeerInitiatedStream(stream: QuicStream) {
@@ -65,7 +63,6 @@ class QuicTestReceiver(identity: TestIdentity = TestIdentity()) : AutoCloseable 
                     }
                 }
 
-                override fun enableDatagramExtension() = true
                 override fun maxConcurrentPeerInitiatedBidirectionalStreams() = 4
             })
             start()

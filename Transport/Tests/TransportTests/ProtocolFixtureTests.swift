@@ -117,39 +117,42 @@ struct ProtocolFixtureTests {
             #expect(FramePacket.packetized(payload) == packet, "\(fixture.name)")
             #expect(FramePacket.payloadSize(for: packet.prefix(FramePacket.headerByteCount)) == payload.count, "\(fixture.name)")
         }
-        #expect(StreamControlMessage.keyframeRequest.rawValue == 0x01)
     }
 
-    private struct DatagramCase: Decodable {
+    private struct ControlCase: Decodable {
         var name: String
-        var frameHex: String
-        var frameID: UInt32
-        var isKeyframe: Bool
-        var maximumDatagramSize: Int
-        var datagramsHex: [String]
+        var json: JSONValue
+    }
+
+    private struct ControlFixture: Decodable {
+        var cases: [ControlCase]
+        var ignored: [JSONValue]
     }
 
     @Test
-    func videoDatagramsMatchFixtures() throws {
-        let cases = try loadFixture("video-datagram.json", key: "cases", as: [DatagramCase].self)
-        #expect(!cases.isEmpty)
-        for fixture in cases {
-            let frame = try #require(Data(hex: fixture.frameHex))
-            let expected = try fixture.datagramsHex.map { try #require(Data(hex: $0)) }
-            let datagrams = VideoDatagram.chunks(
-                of: frame,
-                frameID: fixture.frameID,
-                isKeyframe: fixture.isKeyframe,
-                maximumDatagramSize: fixture.maximumDatagramSize
-            )
-            #expect(datagrams == expected, "\(fixture.name)")
-
-            // The Mac's reassembler must rebuild what the senders produce.
-            var reassembler = FrameReassembler()
-            let events = expected.map { reassembler.add($0) }
-            if fixture.isKeyframe, !expected.isEmpty {
-                #expect(events.last == .frame(frame), "\(fixture.name)")
-            }
+    func controlMessagesMatchFixtures() throws {
+        let fixture = try loadFixture("control-message.json", as: ControlFixture.self)
+        let expected: [String: ControlMessage] = [
+            "offer": .offer(sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n"),
+            "answer": .answer(sdp: "v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\n"),
+            "candidate": .candidate(.init(
+                sdp: "candidate:1 1 udp 2122260223 192.168.1.21 54321 typ host generation 0",
+                sdpMid: "0",
+                sdpMLineIndex: 0
+            )),
+            "candidate without mid": .candidate(.init(sdp: "candidate:2 1 udp 1 10.0.0.2 1 typ host", sdpMid: nil, sdpMLineIndex: 1)),
+            "ping": .ping,
+        ]
+        #expect(fixture.cases.map(\.name).sorted() == expected.keys.sorted())
+        for fixtureCase in fixture.cases {
+            let message = try #require(expected[fixtureCase.name])
+            let json = try JSONEncoder().encode(fixtureCase.json)
+            #expect(try ControlMessage.decode(json) == message, "\(fixtureCase.name)")
+            #expect(try JSONDecoder().decode(JSONValue.self, from: message.encoded()) == fixtureCase.json, "\(fixtureCase.name)")
+        }
+        // Types and shapes this build doesn't know fail to decode; receivers skip them.
+        for ignored in fixture.ignored {
+            #expect(throws: (any Error).self) { try ControlMessage.decode(JSONEncoder().encode(ignored)) }
         }
     }
 }

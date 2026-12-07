@@ -1,5 +1,5 @@
 {
-  "_doc": "Stream framing: a 4-byte big-endian length, then the payload. The 1-byte payload 01 is the Mac's keyframe request.",
+  "_doc": "Stream framing: a 4-byte big-endian length, then the payload (a JSON PairingHello, PairingReply or ControlMessage).",
   "cases": [
     {
       "name": "empty",
@@ -7,7 +7,7 @@
       "packetHex": "00000000"
     },
     {
-      "name": "keyframe request",
+      "name": "one byte",
       "payloadHex": "01",
       "packetHex": "0000000101"
     },

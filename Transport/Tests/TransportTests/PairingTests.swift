@@ -87,8 +87,6 @@ struct PairingTests {
         #expect(client.includePeerToPeer)
         #expect(TransportTLSParameters.makeClientParameters(pinnedFingerprint: Data(), transport: .tcp).includePeerToPeer)
         #expect(client.serviceClass == .interactiveVideo)
-        let quic = try #require(client.defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options)
-        #expect(quic.maxDatagramFrameSize > 0, "Datagram flows never become ready without this")
         #expect(TransportTLSParameters.makeClientParameters(pinnedFingerprint: Data(), transport: .tcp).serviceClass == .interactiveVideo)
     }
 

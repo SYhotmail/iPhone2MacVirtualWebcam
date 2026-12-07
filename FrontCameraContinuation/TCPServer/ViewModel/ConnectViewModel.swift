@@ -28,6 +28,10 @@ final class ConnectViewModel {
     private(set) var backgroundImage: NSImage?
     private(set) var advertisedServiceName: String?
     private(set) var pairedClients = [PairedClient]()
+    /// The phone microphone's peak level, 0...1; nil while the phone sends no audio.
+    private(set) var microphoneLevel: Float?
+    /// The Cam2Mac Microphone driver is installed, so other apps can record the phone.
+    private(set) var isMicrophoneDriverInstalled = MicrophoneFeed.isDriverInstalled
     /// Non-nil while the pairing QR sheet is shown.
     var pairingInvitation: PairingInvitation?
 
@@ -498,6 +502,16 @@ final class ConnectViewModel {
             }
             .store(in: &cancellables)
         
+        manager.audioLevelPublisher
+            .sink { [unowned self] level in
+                if (level == nil) != (self.microphoneLevel == nil) {
+                    // Audio started or stopped: a good moment to notice an install or removal.
+                    self.isMicrophoneDriverInstalled = MicrophoneFeed.isDriverInstalled
+                }
+                self.microphoneLevel = level
+            }
+            .store(in: &cancellables)
+
         manager.advertisedServiceNamePublisher
             .sink { [unowned self] name in
                 self.advertisedServiceName = name

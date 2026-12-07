@@ -6,10 +6,11 @@
 //
 
 import AppKit
+import AVFAudio
 import Combine
 import CoreMedia
 import Foundation
-import H264
+import Media
 import Network
 import Synchronization
 import Transport
@@ -25,11 +26,20 @@ final class ServerManager: @unchecked Sendable {
     private let sinkClient = VirtualCameraSinkClient()
     private let frameConverter = VirtualCameraSampleBufferConverter()
     private let blurProcessor = BackgroundBlurMetalRenderer()
+    /// Plays the phone's microphone into the Cam2Mac Microphone driver, when installed.
+    private let microphoneFeed = MicrophoneFeed()
     private var decodedFrameCancellable: Task<Void,Never>?
-    private var decodedFrameInputCancellable: AnyCancellable?
     private var _sharedFrameProvider: AnyPublisher<CMSampleBuffer, Never>!
     private let processedFramePublisher = PassthroughSubject<CMSampleBuffer, Never>()
-    let decoder = VideoDecoder()
+    private var mediaReceiver: MediaReceiver!
+    /// Set once the current sender's first frame arrived, so the server keeps other senders out.
+    private let hasMarkedStreaming = Mutex(false)
+    /// The last decoded frame size, logged when it changes (WebRTC may adapt it).
+    private let lastFrameSize = Mutex(CGSize.zero)
+    /// Loudest phone-microphone sample since the meter last read it, and whether any audio arrived.
+    private let audioMeter = Mutex((peak: Float(0), hasAudio: false))
+    /// Set once the current sender's first audio buffer arrived (logged once per stream).
+    private let hasLoggedAudio = Mutex(false)
     let queue = DispatchQueue(label: "videoeffect.queue")
     private let frameProcessingStateQueue = DispatchQueue(label: "server.frame-processing.state")
     private var frameProcessingState = FrameProcessingState()
@@ -53,6 +63,46 @@ final class ServerManager: @unchecked Sendable {
         self.pairingAuthority = pairingAuthority
         self.certificateFingerprint = identity.fingerprint
         self.preferredServiceName = serviceName
+        self.mediaReceiver = MediaReceiver(
+            onSignal: { [streamServer] message in
+                Task { await streamServer.send(message) }
+            },
+            onStateChanged: { [streamServer] state in
+                // The sender reconnects with a fresh session.
+                guard state == .failed else { return }
+                Task { await streamServer.disconnectClients() }
+            },
+            onFrame: { [weak self] pixelBuffer in
+                self?.handleReceivedFrame(pixelBuffer)
+            },
+            onAudio: { [weak self] buffer in
+                guard let self else { return }
+                microphoneFeed.enqueue(buffer)
+                let peak = buffer.peakLevel
+                audioMeter.withLock { meter in
+                    meter = (max(meter.peak, peak), true)
+                }
+                if hasLoggedAudio.withLock({ logged in defer { logged = true }; return !logged }) {
+                    debugPrint("🎙️ Receiving \(Int(buffer.format.sampleRate)) Hz audio")
+                }
+            }
+        )
+    }
+
+    private func handleReceivedFrame(_ pixelBuffer: CVPixelBuffer) {
+        let isFirstFrame = hasMarkedStreaming.withLock { marked in
+            defer { marked = true }
+            return !marked
+        }
+        if isFirstFrame {
+            Task { await streamServer.markStreaming() }
+        }
+        let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
+        if lastFrameSize.withLock({ last in defer { last = size }; return last != size }) {
+            debugPrint("🎞️ Receiving \(Int(size.width))x\(Int(size.height)) frames")
+        }
+        guard let sampleBuffer = SendableSampleBuffer(pixelBuffer: pixelBuffer) else { return }
+        enqueueLatestDecodedFrame(sampleBuffer.value)
     }
     
     private func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer? {
@@ -105,6 +155,20 @@ final class ServerManager: @unchecked Sendable {
             .onMainAnyPublisher()
     }
 
+    /// The phone microphone's peak level (0...1) ten times a second; nil while no audio arrives.
+    var audioLevelPublisher: AnyPublisher<Float?, Never> {
+        Timer.publish(every: 0.1, on: .main, in: .common)
+            .autoconnect()
+            .map { [weak self] _ in
+                self?.audioMeter.withLock { meter in
+                    defer { meter = (0, false) }
+                    return meter.hasAudio ? meter.peak : nil
+                }
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
     var connectedPublisher: AnyPublisher<Bool, Never> {
         streamServer.state.listenerState.combineLatest(streamServer.state.connectionState)
             .map { $0 == .ready && $1 == .ready }
@@ -131,15 +195,13 @@ final class ServerManager: @unchecked Sendable {
             await bindStreamServerCore()
         }
 
-        bindDecodedFrameProcessing()
-        
         decodedFrameCancellable = Task {
             guard !Task.isCancelled else {
                 return
             }
             
             let stream = sharedFrameProvider
-                .map { VideoDecoder.SendableSampleBuffer(value: $0) }
+                .map { SendableSampleBuffer(value: $0) }
                 .values
             
             for await bufferWrapper in stream {
@@ -153,8 +215,8 @@ final class ServerManager: @unchecked Sendable {
     }
     
     private func bindStreamServerCore() async {
-        await streamServer.setFrameHandler { [weak self] data in
-            self?.decoder.scheduleToDecode(data)
+        await streamServer.setControlMessageHandler { [mediaReceiver] message in
+            mediaReceiver?.handle(message)
         }
 
         await streamServer.setStreamUnavailableHandler { [weak self] in
@@ -189,13 +251,6 @@ final class ServerManager: @unchecked Sendable {
         await streamServer.stop()
     }
     
-    private func bindDecodedFrameProcessing() {
-        decodedFrameInputCancellable = decoder.publisher
-            .sink { [weak self] sampleBuffer in
-                self?.enqueueLatestDecodedFrame(sampleBuffer.value)
-            }
-    }
-
     private func enqueueLatestDecodedFrame(_ sampleBuffer: CMSampleBuffer) {
         var shouldStartProcessing = false
         frameProcessingStateQueue.sync {
@@ -244,12 +299,11 @@ final class ServerManager: @unchecked Sendable {
     }
 
     private func handleStreamUnavailable() {
+        mediaReceiver.stop()
+        hasMarkedStreaming.withLock { $0 = false }
+        hasLoggedAudio.withLock { $0 = false }
+        microphoneFeed.stop()
         clearPendingDecodedFrames()
-        resetDecoder()
-    }
-
-    private func resetDecoder() {
-        decoder.scheduleToReset()
     }
     
     func stop() {
@@ -257,21 +311,22 @@ final class ServerManager: @unchecked Sendable {
             unbindCore()
         }
         
+        mediaReceiver.stop()
+        microphoneFeed.stop()
+        hasLoggedAudio.withLock { $0 = false }
         Task {
-            await decoder.reset()
             await stopCore()
         }
     }
     
     private func unbindStreamServerCore() async {
-        await streamServer.setFrameHandler(nil)
+        await streamServer.setControlMessageHandler(nil)
         await streamServer.setStreamUnavailableHandler(nil)
         await streamServer.setHelloAuthorizer(nil)
     }
     
     private func unbindCore() {
         decodedFrameCancellable?.cancel()
-        decodedFrameInputCancellable = nil
         clearPendingDecodedFrames()
         Task {
             await unbindStreamServerCore()

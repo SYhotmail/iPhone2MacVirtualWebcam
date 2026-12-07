@@ -8,8 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		2139DC382F92E69B00ECF1D1 /* by.sy.TCPServer.Cam2Mac.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = 2139DC2E2F92E69B00ECF1D1 /* by.sy.TCPServer.Cam2Mac.systemextension */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-		B10000010000000000000001 /* H264 in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000001 /* H264 */; };
-		B10000010000000000000002 /* H264 in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000002 /* H264 */; };
+		B10000010000000000000001 /* Media in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000001 /* Media */; };
+		B10000010000000000000002 /* Media in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000002 /* Media */; };
 		B10000010000000000000003 /* Transport in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000003 /* Transport */; };
 		B10000010000000000000004 /* Transport in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000004 /* Transport */; };
 /* End PBXBuildFile section */
@@ -122,7 +122,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B10000010000000000000001 /* H264 in Frameworks */,
+				B10000010000000000000001 /* Media in Frameworks */,
 				B10000010000000000000003 /* Transport in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -131,7 +131,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B10000010000000000000002 /* H264 in Frameworks */,
+				B10000010000000000000002 /* Media in Frameworks */,
 				B10000010000000000000004 /* Transport in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -203,7 +203,7 @@
 			);
 			name = FrontCameraContinuation;
 			packageProductDependencies = (
-				B10000050000000000000001 /* H264 */,
+				B10000050000000000000001 /* Media */,
 				B10000050000000000000003 /* Transport */,
 			);
 			productName = FrontCameraContinuation;
@@ -230,7 +230,7 @@
 			);
 			name = Cam2Mac;
 			packageProductDependencies = (
-				B10000050000000000000002 /* H264 */,
+				B10000050000000000000002 /* Media */,
 				B10000050000000000000004 /* Transport */,
 			);
 			productName = Cam2Mac;
@@ -268,7 +268,7 @@
 			mainGroup = 215482B72F91423800163538;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				B10000040000000000000001 /* XCLocalSwiftPackageReference "../H264" */,
+				B10000040000000000000001 /* XCLocalSwiftPackageReference "../Media" */,
 				B10000040000000000000002 /* XCLocalSwiftPackageReference "../Transport" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -560,6 +560,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Cam2Mac;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Stream camera video";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Send your voice to your Mac with the camera video.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -599,6 +600,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Cam2Mac;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSCameraUsageDescription = "Stream camera video";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Send your voice to your Mac with the camera video.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -776,9 +778,9 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		B10000040000000000000001 /* XCLocalSwiftPackageReference "../H264" */ = {
+		B10000040000000000000001 /* XCLocalSwiftPackageReference "../Media" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = ../H264;
+			relativePath = ../Media;
 		};
 		B10000040000000000000002 /* XCLocalSwiftPackageReference "../Transport" */ = {
 			isa = XCLocalSwiftPackageReference;
@@ -787,15 +789,15 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		B10000050000000000000001 /* H264 */ = {
+		B10000050000000000000001 /* Media */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B10000040000000000000001 /* XCLocalSwiftPackageReference "../H264" */;
-			productName = H264;
+			package = B10000040000000000000001 /* XCLocalSwiftPackageReference "../Media" */;
+			productName = Media;
 		};
-		B10000050000000000000002 /* H264 */ = {
+		B10000050000000000000002 /* Media */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B10000040000000000000001 /* XCLocalSwiftPackageReference "../H264" */;
-			productName = H264;
+			package = B10000040000000000000001 /* XCLocalSwiftPackageReference "../Media" */;
+			productName = Media;
 		};
 		B10000050000000000000003 /* Transport */ = {
 			isa = XCSwiftPackageProductDependency;

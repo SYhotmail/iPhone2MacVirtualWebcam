@@ -31,7 +31,7 @@ class PairingHello private constructor(
     fun encode(): ByteArray = json.encodeToString(serializer(), this).toByteArray(Charsets.UTF_8)
 
     companion object {
-        const val CURRENT_VERSION = 3
+        const val CURRENT_VERSION = 4
         /** The Mac rejects larger hellos (`PairingHello.maximumEncodedSize`); keep the free-form name well below that. */
         private const val MAXIMUM_DEVICE_NAME_LENGTH = 200
 

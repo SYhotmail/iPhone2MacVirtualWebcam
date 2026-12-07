@@ -12,18 +12,18 @@ public final class FrameStreamServerState: @unchecked Sendable {
     public init() {}
 }
 
-/// Receives frame data from a single client over the configured network transport.
+/// Accepts one sender at a time and carries its control stream: pairing first, then
+/// `ControlMessage`s (WebRTC signaling and keepalives). Media itself travels over WebRTC.
 ///
-/// Every connection must first send a `PairingHello`; frames are only accepted after the
-/// injected authorizer approves it. Over QUIC, frames arrive as datagrams and are reassembled
-/// with `FrameReassembler`; over TCP, they arrive length-prefixed on the stream.
+/// Every connection must first send a `PairingHello`; control messages are only exchanged after
+/// the injected authorizer approves it.
 public actor FrameStreamServer {
     public typealias HelloAuthorizer = @Sendable (PairingHello) async -> PairingReply
 
     public nonisolated let state: FrameStreamServerState
     private var helloAuthorizer: HelloAuthorizer?
 
-    private var onFrame: (@Sendable (Data) -> Void)?
+    private var onControlMessage: (@Sendable (ControlMessage) -> Void)?
     private var onStreamUnavailable: (@Sendable () -> Void)?
 
     private var listener: (any TransportListener)! {
@@ -37,11 +37,12 @@ public actor FrameStreamServer {
 
     private var connections = [any TransportConnection]()
     private var inactivityTimers = [ObjectIdentifier: DispatchWorkItem]()
+    private var authenticatedConnectionIDs = Set<ObjectIdentifier>()
     private var streamingConnectionIDs = Set<ObjectIdentifier>()
-    private let inactivityTimeout: TimeInterval = 2
-    /// The sender also sends a keyframe every second; this keeps a lossy burst from flooding requests.
-    private let keyframeRequestInterval: Duration = .milliseconds(500)
-    private var lastKeyframeRequest: ContinuousClock.Instant?
+    /// Time a new connection has to send its hello.
+    private let helloTimeout: TimeInterval = 2
+    /// Time an authenticated sender may stay silent; it pings every `FrameStreamClient.keepaliveInterval`.
+    static let authenticatedInactivityTimeout: TimeInterval = 5
     private let connectionQueue = DispatchQueue.global(qos: .userInitiated)
     typealias TransportListenerFactory = @Sendable (NWEndpoint.Port) throws -> any TransportListener
     public typealias NWListenerFactory = @Sendable (NWEndpoint.Port) throws -> NWListener
@@ -66,16 +67,39 @@ public actor FrameStreamServer {
         self.listenerFactory = listenerFactory
     }
 
-    public func setFrameHandler(_ handler: (@Sendable (Data) -> Void)?) {
-        onFrame = handler
+    /// Called for each control message from the authenticated sender (keepalives excluded).
+    public func setControlMessageHandler(_ handler: (@Sendable (ControlMessage) -> Void)?) {
+        onControlMessage = handler
     }
 
     public func setHelloAuthorizer(_ authorizer: HelloAuthorizer?) {
         helloAuthorizer = authorizer
     }
 
+    /// Called whenever the sender's connection ends or is replaced; tear its media session down.
     public func setStreamUnavailableHandler(_ handler: (@Sendable () -> Void)?) {
         onStreamUnavailable = handler
+    }
+
+    /// Sends a control message to the authenticated sender; dropped if there is none.
+    public func send(_ message: ControlMessage) async {
+        guard let connection = connections.first(where: { authenticatedConnectionIDs.contains(ObjectIdentifier($0)) }) else {
+            return
+        }
+        do {
+            try await connection.send(content: FramePacket.packetized(message.encoded()))
+        } catch {
+            debugPrint("❌ Failed to send control message:", error)
+        }
+    }
+
+    /// Marks the authenticated sender as streaming (its media arrived), so other senders are
+    /// rejected instead of replacing it.
+    public func markStreaming() {
+        guard let connection = connections.first(where: { authenticatedConnectionIDs.contains(ObjectIdentifier($0)) }) else {
+            return
+        }
+        streamingConnectionIDs.insert(ObjectIdentifier(connection))
     }
 
     /// Starts listening on `port`, advertising `serviceName` over Bonjour when given.
@@ -118,6 +142,8 @@ public actor FrameStreamServer {
             }
         }
         connections.removeAll()
+        authenticatedConnectionIDs.removeAll()
+        streamingConnectionIDs.removeAll()
         state.connectionState.value = .cancelled
         onStreamUnavailable?()
     }
@@ -138,7 +164,7 @@ public actor FrameStreamServer {
 
         switch connectionState {
         case .ready:
-            scheduleInactivityTimeout(for: connection)
+            scheduleInactivityTimeout(for: connection, after: helloTimeout)
             Task {
                 await authenticate(connection)
             }
@@ -159,7 +185,7 @@ public actor FrameStreamServer {
     private func bind(to connection: any TransportConnection) {
         connection.stateUpdateHandler = { [weak self] connectionState in
             guard let self else { return }
-            Task { 
+            Task {
                 await self.handleConnectionStateUpdate(connectionState, for: connection)
             }
         }
@@ -186,6 +212,7 @@ public actor FrameStreamServer {
         cancelInactivityTimeout(for: connection)
         connection.stateUpdateHandler = nil
         let connectionID = ObjectIdentifier(connection)
+        authenticatedConnectionIDs.remove(connectionID)
         streamingConnectionIDs.remove(connectionID)
         connections.removeAll { ObjectIdentifier($0) == connectionID }
     }
@@ -204,142 +231,95 @@ public actor FrameStreamServer {
             }
         } catch {
             debugPrint("❌ Failed to read hello:", error)
-            cancelAndClose(connection)
+            close(connection, cancel: true)
             return
         }
 
-        guard self.connection(matching: ObjectIdentifier(connection)) != nil else {
+        let connectionID = ObjectIdentifier(connection)
+        guard self.connection(matching: connectionID) != nil else {
             return
-        }
-
-        // Open the datagram flow before replying, so it exists when the client's first frame arrives.
-        if reply.ok, let datagramFlow = connection.openDatagramFlow() {
-            datagramFlow.start(queue: connectionQueue)
-            receiveDatagrams(from: datagramFlow, for: connection)
         }
 
         do {
             try await connection.send(content: FramePacket.packetized(JSONEncoder().encode(reply)))
         } catch {
             debugPrint("❌ Failed to send hello reply:", error)
-            cancelAndClose(connection)
+            close(connection, cancel: true)
             return
         }
 
         guard reply.ok else {
             debugPrint("🚫 Rejected client:", reply.reason ?? "")
-            cancelAndClose(connection)
+            close(connection, cancel: true)
             return
         }
 
-        scheduleInactivityTimeout(for: connection)
-        receive(from: connection)
-    }
-
-    private func receive(from connection: any TransportConnection) {
+        guard self.connection(matching: connectionID) != nil else {
+            return
+        }
+        authenticatedConnectionIDs.insert(connectionID)
+        scheduleInactivityTimeout(for: connection, after: Self.authenticatedInactivityTimeout)
         Task {
-            await readFrame(from: connection)
+            await readControlMessages(from: connection)
         }
     }
 
-    private func cancelAndClose(_ connection: any TransportConnection) {
-        close(connection, cancel: true)
-    }
-
-    private func readFrame(from connection: any TransportConnection) async {
-        let frame: Data
-        do {
-            frame = try await FramePacket.read(from: connection)
-        } catch {
-            debugPrint("❌ Failed to read frame:", error)
-            cancelAndClose(connection)
-            return
-        }
-
-        finishReceivingFrame(frame, from: connection)
-    }
-
-    private func finishReceivingFrame(_ frame: Data, from connection: any TransportConnection) {
-        deliver(frame, from: connection)
-        receive(from: connection)
-    }
-
-    private func deliver(_ frame: Data, from connection: any TransportConnection) {
-        streamingConnectionIDs.insert(ObjectIdentifier(connection))
-        scheduleInactivityTimeout(for: connection)
-        onFrame?(frame)
-    }
-
-    /// Reassembles datagram frames until the flow ends or the connection is closed.
-    private func receiveDatagrams(from flow: any TransportDatagramFlow, for connection: any TransportConnection) {
+    /// Reads control messages until the stream ends or the connection is replaced.
+    private func readControlMessages(from connection: any TransportConnection) async {
         let connectionID = ObjectIdentifier(connection)
-        Task { [weak self] in
-            var reassembler = FrameReassembler()
-            while let datagram = try? await flow.receive() {
-                guard let self, await self.handle(reassembler.add(datagram), connectionID: connectionID) else {
-                    break
+        while true {
+            let payload: Data
+            do {
+                payload = try await FramePacket.read(from: connection, maximumPayloadSize: ControlMessage.maximumEncodedSize)
+            } catch {
+                debugPrint("❌ Control stream ended:", error)
+                if self.connection(matching: connectionID) != nil {
+                    close(connection, cancel: true)
                 }
+                return
             }
-            flow.cancel()
+
+            guard self.connection(matching: connectionID) != nil else {
+                return
+            }
+            scheduleInactivityTimeout(for: connection, after: Self.authenticatedInactivityTimeout)
+
+            // A message this build doesn't know is skipped, not fatal: a newer sender may add types.
+            guard let message = try? ControlMessage.decode(payload) else {
+                debugPrint("⚠️ Ignoring unknown control message")
+                continue
+            }
+            if message != .ping {
+                onControlMessage?(message)
+            }
         }
     }
 
-    /// Returns `false` once the connection is gone.
-    private func handle(_ event: FrameReassembler.Event, connectionID: ObjectIdentifier) -> Bool {
-        guard let connection = connection(matching: connectionID) else {
-            return false
-        }
-        switch event {
-        case .none:
-            break
-        case .frame(let frame):
-            deliver(frame, from: connection)
-        case .needsKeyframe:
-            // Frames still arrive, so the client is alive.
-            scheduleInactivityTimeout(for: connection)
-            requestKeyframe(from: connection)
-        }
-        return true
-    }
-
-    private func requestKeyframe(from connection: any TransportConnection) {
-        let now = ContinuousClock.now
-        if let lastKeyframeRequest, now - lastKeyframeRequest < keyframeRequestInterval {
-            return
-        }
-        lastKeyframeRequest = now
-        let message = FramePacket.packetized(Data([StreamControlMessage.keyframeRequest.rawValue]))
-        Task {
-            try? await connection.send(content: message)
-        }
-    }
-
-    private func scheduleInactivityTimeout(for connection: any TransportConnection) {
+    private func scheduleInactivityTimeout(for connection: any TransportConnection, after timeout: TimeInterval) {
         let identifier = ObjectIdentifier(connection)
         let workItem = DispatchWorkItem(flags: .enforceQoS) { [weak self] in
             guard let self else { return }
-            
+
             Task {
                 let connection = await self.connection(matching: identifier)
                 guard let connection else { return }
-                
-                debugPrint("⏱️ No video frames received; closing stale connection")
+
+                debugPrint("⏱️ Sender went silent; closing stale connection")
                 await self.close(connection, cancel: true)
             }
         }
 
         cancelInactivityTimeout(identifier: identifier)
         inactivityTimers[identifier] = workItem
-        connectionQueue.asyncAfter(deadline: .now() + inactivityTimeout, execute: workItem)
+        connectionQueue.asyncAfter(deadline: .now() + timeout, execute: workItem)
     }
-    
+
     private func cancelInactivityTimeout(identifier: ObjectIdentifier) {
         inactivityTimers.removeValue(forKey: identifier)?.cancel()
     }
 
     private func cancelInactivityTimeout(for connection: any TransportConnection) {
-        let identifier = ObjectIdentifier(connection)
-        cancelInactivityTimeout(identifier: identifier)
+        cancelInactivityTimeout(identifier: ObjectIdentifier(connection))
     }
 
     private func connection(matching identifier: ObjectIdentifier) -> (any TransportConnection)? {

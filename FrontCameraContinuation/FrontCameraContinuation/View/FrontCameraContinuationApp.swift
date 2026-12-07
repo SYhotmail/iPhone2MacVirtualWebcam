@@ -14,6 +14,10 @@ struct FrontCameraContinuationApp: App {
     @State private var launchResult: Result<ContentViewModel, Error>
 
     init() {
+        #if DEBUG
+        // Line-buffered, so `devicectl ... --console` shows each line as it's printed.
+        setvbuf(stdout, nil, _IOLBF, 0)
+        #endif
         launchResult = Result {
             try ContentViewModel()
         }

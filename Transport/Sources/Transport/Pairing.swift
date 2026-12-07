@@ -22,7 +22,9 @@ public struct PairingHello: Codable, Sendable, Equatable {
         case hello
     }
 
-    public static let currentVersion = 3
+    /// 2: frames moved to QUIC datagrams. 3: HEVC instead of H.264. 4: media over WebRTC,
+    /// the control stream carries `ControlMessage`s.
+    public static let currentVersion = 4
     static let maximumEncodedSize = 4096
 
     public var version: Int

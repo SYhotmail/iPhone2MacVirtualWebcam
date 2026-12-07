@@ -1,0 +1,39 @@
+{
+  "_doc": "ControlMessage: JSON in a FramePacket on the control stream after PairingReply ok. The sender offers, the receiver answers, ICE candidates trickle both ways, and the sender pings every second. Receivers skip messages they can't decode (the `ignored` list) instead of closing the connection.",
+  "cases": [
+    {
+      "name": "offer",
+      "json": { "type": "offer", "sdp": "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n" }
+    },
+    {
+      "name": "answer",
+      "json": { "type": "answer", "sdp": "v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\n" }
+    },
+    {
+      "name": "candidate",
+      "json": {
+        "type": "candidate",
+        "candidate": "candidate:1 1 udp 2122260223 192.168.1.21 54321 typ host generation 0",
+        "sdpMid": "0",
+        "sdpMLineIndex": 0
+      }
+    },
+    {
+      "name": "candidate without mid",
+      "json": {
+        "type": "candidate",
+        "candidate": "candidate:2 1 udp 1 10.0.0.2 1 typ host",
+        "sdpMLineIndex": 1
+      }
+    },
+    {
+      "name": "ping",
+      "json": { "type": "ping" }
+    }
+  ],
+  "ignored": [
+    { "type": "future" },
+    { "type": "offer" },
+    { "sdp": "v=0" }
+  ]
+}

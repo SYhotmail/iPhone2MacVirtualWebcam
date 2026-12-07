@@ -334,6 +334,8 @@ struct ConnectView: View {
                     tint: viewModel.connectionReady ? palette.successColor : palette.cautionColor
                 )
             }
+
+            microphoneMeter
         }
         .padding(ConnectViewLayout.cardPadding)
         .background(palette.panelBackground, in: RoundedRectangle(cornerRadius: ConnectViewLayout.cardCornerRadius, style: .continuous))
@@ -644,6 +646,51 @@ struct ConnectView: View {
         }
         .buttonStyle(.plain)
         .help(title)
+    }
+
+    /// The phone microphone's level on a -60...0 dBFS scale.
+    private var microphoneMeter: some View {
+        let level = viewModel.microphoneLevel
+        let fraction = level.map { CGFloat(max(0, min(1, (20 * log10(max($0, 1e-6)) + 60) / 60))) } ?? 0
+        return HStack(alignment: .center, spacing: 10) {
+            Image(systemName: level == nil ? "mic.slash" : "mic.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.secondaryText)
+                .frame(width: 16)
+
+            Text("Phone Microphone")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.secondaryText)
+
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.secondaryText.opacity(0.18))
+                    Capsule()
+                        .fill(fraction > 0.95 ? palette.cautionColor : palette.successColor)
+                        .frame(width: proxy.size.width * fraction)
+                }
+            }
+            .frame(height: 6)
+            .animation(.linear(duration: 0.1), value: fraction)
+
+            Text(level == nil ? "No audio" : "Receiving")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(palette.primaryText)
+                .fixedSize()
+
+            Image(systemName: viewModel.isMicrophoneDriverInstalled ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(viewModel.isMicrophoneDriverInstalled ? palette.successColor : palette.cautionColor)
+                .help(viewModel.isMicrophoneDriverInstalled
+                      ? "Other apps can record the phone from the \"Cam2Mac Microphone\" input."
+                      : "Install the Cam2Mac Microphone to use the phone in other apps: run sh AudioDriver/install.sh from the project folder (asks for an administrator password).")
+        }
+        .padding(.horizontal, ConnectViewLayout.inputPadding)
+        .padding(.vertical, 10)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Phone microphone")
+        .accessibilityValue((level == nil ? "No audio" : "\(Int(fraction * 100)) percent")
+                            + (viewModel.isMicrophoneDriverInstalled ? ", Cam2Mac Microphone installed" : ", Cam2Mac Microphone not installed"))
     }
 
     private func statusItem(title: String,

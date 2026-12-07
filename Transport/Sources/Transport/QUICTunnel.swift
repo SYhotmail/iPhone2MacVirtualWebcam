@@ -1,66 +1,9 @@
 import Foundation
 import Network
 
-// A QUIC connection ("tunnel") between iPhone and Mac carries one bidirectional stream for
-// pairing and control messages, and one datagram flow for video. Network.framework models the
-// tunnel as an `NWConnectionGroup` with an `NWMultiplexGroup` descriptor.
-
-extension NWConnectionGroup {
-    /// Opens the tunnel's datagram flow. QUIC allows one per connection.
-    ///
-    /// The flow must use the group's own QUIC options (with `isDatagram` set); fresh options fail
-    /// with "could not find protocol to join".
-    func extractDatagramFlow() -> NWConnection? {
-        guard let options = parameters.defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options else {
-            return nil
-        }
-        options.isDatagram = true
-        defer { options.isDatagram = false }
-        return extract(connectionTo: nil, using: options)
-    }
-}
-
-final class NWDatagramFlowAdapter: TransportDatagramFlow, @unchecked Sendable {
-    private let connection: NWConnection
-
-    init(connection: NWConnection) {
-        self.connection = connection
-    }
-
-    var maximumDatagramSize: Int {
-        let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata
-        let usable = metadata?.usableDatagramFrameSize ?? 0
-        return usable > 0 ? usable : VideoDatagram.fallbackMaximumDatagramSize
-    }
-
-    func start(queue: DispatchQueue) {
-        connection.start(queue: queue)
-    }
-
-    func cancel() {
-        connection.cancel()
-    }
-
-    func send(_ datagram: Data) {
-        // Fire and forget: waiting for each datagram would stall the sender behind a slow path,
-        // and a lost datagram is handled by the receiver anyway.
-        connection.send(content: datagram, completion: .idempotent)
-    }
-
-    func receive() async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            connection.receiveMessage { data, _, _, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data {
-                    continuation.resume(returning: data)
-                } else {
-                    continuation.resume(throwing: NWError.posix(.ENOTCONN))
-                }
-            }
-        }
-    }
-}
+// A QUIC connection ("tunnel") between a sender and the Mac carries one bidirectional stream for
+// pairing and control messages (WebRTC signaling); media travels over WebRTC. Network.framework
+// models the tunnel as an `NWConnectionGroup` with an `NWMultiplexGroup` descriptor.
 
 /// Server side: turns an incoming tunnel into the `TransportConnection` for its control stream.
 ///
@@ -258,10 +201,6 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
 
     func receive(minimumIncompleteLength: Int, maximumLength: Int) async throws -> TransportReceiveResult {
         try await requireStream().receive(minimumIncompleteLength: minimumIncompleteLength, maximumLength: maximumLength)
-    }
-
-    func openDatagramFlow() -> (any TransportDatagramFlow)? {
-        lock.withLock { stream }?.openDatagramFlow()
     }
 
     private func requireStream() throws -> NWConnectionAdapter {

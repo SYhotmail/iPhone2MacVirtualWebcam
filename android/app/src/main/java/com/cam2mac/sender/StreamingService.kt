@@ -1,5 +1,6 @@
 package com.cam2mac.sender
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -16,17 +18,23 @@ import androidx.core.content.ContextCompat
 import com.cam2mac.sender.ui.MainActivity
 
 /**
- * Keeps the app in the foreground state while streaming, so Android lets it keep using the camera after the user
- * leaves the app. It only shows the notification: `SenderViewModel` owns the camera, encoder and connection, and
+ * Keeps the app in the foreground state while streaming, so Android lets it keep using the camera (and the
+ * microphone, when allowed) after the user leaves the app. It only shows the notification: `SenderViewModel` owns the camera, encoder and connection, and
  * starts and stops this service with the stream.
  */
 class StreamingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Camera use from a foreground service needs the camera type from Android 11 on (and is only allowed when
-        // started while the app is visible, which Start guarantees).
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0
+        // Camera and microphone use from a foreground service need these types from Android 11 on (and are only
+        // allowed when started while the app is visible, which Start guarantees). Claiming the microphone type
+        // without the permission throws, so it's only claimed when granted.
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val microphone = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or (if (microphone) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+        } else {
+            0
+        }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), type)
         // Not restarted by the system: without the app's view model there is nothing to stream.
         return START_NOT_STICKY

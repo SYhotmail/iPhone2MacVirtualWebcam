@@ -21,7 +21,7 @@ class PairingHelloTest {
     fun pairEncodesLikeSwiftJSONEncoder() {
         val json = decode(PairingHello.pair(token, clientID, secret, "Pixel 9"))
         assertEquals(setOf("v", "type", "clientID", "secret", "token", "name"), json.keys)
-        assertEquals(JsonPrimitive(3), json["v"])
+        assertEquals(JsonPrimitive(4), json["v"])
         assertEquals(JsonPrimitive("pair"), json["type"])
         assertEquals(JsonPrimitive("0B9A1C2D-3E4F-4A5B-8C6D-7E8F9A0B1C2D"), json["clientID"])
         assertEquals(JsonPrimitive("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="), json["secret"])

@@ -31,7 +31,16 @@ final class SampleBufferRendererBridge {
             .buffer(size: 1, prefetch: .byRequest, whenFull: .dropOldest)
             .receive(on: renderQueue)
             .sink { [weak renderer] sampleBuffer in
-                guard let renderer, renderer.isReadyForMoreMediaData else {
+                guard let renderer else {
+                    return
+                }
+                // The system can interrupt the renderer while the app is in the background; it then fails and
+                // ignores frames until it is flushed (a reported blank preview after returning to the app).
+                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                    debugPrint("⚠️ Preview renderer needed a flush:", renderer.error.map { "\($0)" } ?? "no error")
+                    renderer.flush()
+                }
+                guard renderer.isReadyForMoreMediaData else {
                     return
                 }
                 renderer.enqueue(sampleBuffer)

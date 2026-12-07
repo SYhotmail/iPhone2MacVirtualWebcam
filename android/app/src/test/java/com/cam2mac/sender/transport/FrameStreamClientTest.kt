@@ -9,7 +9,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -18,7 +17,6 @@ import tech.kwik.core.QuicStream
 import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 class FrameStreamClientTest {
@@ -38,34 +36,31 @@ class FrameStreamClientTest {
         fingerprint: ByteArray = mac.fingerprint,
         hello: () -> PairingHello = { PairingHello.hello(clientID, secret) },
         onAccepted: (PairingHello) -> Unit = {},
-        onKeyframeRequest: () -> Unit = {},
+        onControlMessage: (ControlMessage) -> Unit = {},
         candidates: () -> Sequence<InetSocketAddress> = { sequenceOf(receiver.address) },
-        backlogLimitBytes: Long = SendBacklog.DEFAULT_LIMIT_BYTES,
     ) = FrameStreamClient(
         candidates = candidates,
         trust = PinnedTrust(fingerprint),
         hello = hello,
         onAccepted = onAccepted,
-        onKeyframeRequest = onKeyframeRequest,
-        backlogLimitBytes = backlogLimitBytes,
+        onControlMessage = onControlMessage,
     ).also { client = it }
 
-    /** Accepts the next connection, answers its hello with ok and waits until the client streams on it. */
-    private fun acceptStreaming(keyframeRequests: Semaphore): QuicTestReceiver.Peer {
-        val peer = receiver.accept()
-        val control = peer.control()
+    /** Accepts the next connection, answers its hello with ok and waits until the client is connected. */
+    private fun acceptConnected(streamClient: FrameStreamClient): QuicStream {
+        val control = receiver.accept().control()
         control.readHello()
         control.reply("""{"ok":true}""")
-        // The client requests a keyframe as soon as it can send video on this connection.
-        assertTrue(keyframeRequests.tryAcquire(5, TimeUnit.SECONDS))
-        return peer
+        runBlocking { withTimeout(5_000) { streamClient.status.first { it == StreamStatus.Streaming } } }
+        return control
     }
 
-    private fun InOrderReassembler.assertNext(frameID: Int, isKeyframe: Boolean, data: ByteArray) {
-        val frame = checkNotNull(next()) { "frame $frameID never completed" }
-        assertEquals(frameID, frame.frameID)
-        assertEquals(isKeyframe, frame.isKeyframe)
-        assertArrayEquals(data, frame.data)
+    /** The next control message the client sent, skipping pings unless [includePings]. */
+    private fun QuicStream.readMessage(includePings: Boolean = false): ControlMessage {
+        while (true) {
+            val message = checkNotNull(ControlMessage.decode(FramePacket.read(inputStream, ControlMessage.MAXIMUM_ENCODED_SIZE)))
+            if (includePings || message != ControlMessage.Ping) return message
+        }
     }
 
     private fun QuicStream.readHello(): JsonObject {
@@ -81,92 +76,57 @@ class FrameStreamClientTest {
     private fun QuicStream.reply(json: String) = reply(json.toByteArray())
 
     @Test
-    fun streamsDatagramsAndHandlesKeyframeRequests() {
-        val keyframeRequests = Semaphore(0)
-        val streamClient = makeClient(onKeyframeRequest = { keyframeRequests.release() })
+    fun exchangesControlMessagesAfterHello() {
+        val received = LinkedBlockingQueue<ControlMessage>()
+        val streamClient = makeClient(onControlMessage = received::put)
         streamClient.start()
 
-        val peer = receiver.accept()
-        val control = peer.control()
+        val control = receiver.accept().control()
         val hello = control.readHello()
         assertEquals("hello", hello["type"]?.jsonPrimitive?.content)
         assertEquals(clientID.toString().uppercase(), hello["clientID"]?.jsonPrimitive?.content)
+        assertEquals(4, hello["v"]?.jsonPrimitive?.content?.toInt())
         control.reply("""{"ok":true}""")
-
-        // Streaming starts with a keyframe request so the Mac gets parameter sets within its 2 s timeout.
-        assertTrue(keyframeRequests.tryAcquire(5, TimeUnit.SECONDS))
         runBlocking { withTimeout(5_000) { streamClient.status.first { it == StreamStatus.Streaming } } }
 
-        // Deltas before the first keyframe are useless to the Mac and dropped.
-        streamClient.send(byteArrayOf(0, 0, 0, 1, 0x02, 0x01), isKeyframe = false)
-        val keyframe = ByteArray(3_000) { it.toByte() }
-        streamClient.send(keyframe, isKeyframe = true)
-        val delta = byteArrayOf(0, 0, 0, 1, 0x02, 0x01, 0x55)
-        streamClient.send(delta, isKeyframe = false)
-        // Had the leading delta gone out, it would be frame 0.
-        val frames = InOrderReassembler(peer.datagrams)
-        frames.assertNext(frameID = 0, isKeyframe = true, data = keyframe)
-        frames.assertNext(frameID = 1, isKeyframe = false, data = delta)
+        val offer = ControlMessage.Offer("v=0\r\n")
+        streamClient.send(offer)
+        assertEquals(offer, control.readMessage())
 
-        control.reply(byteArrayOf(0x01))
-        assertTrue("[0x01] did not trigger a keyframe request", keyframeRequests.tryAcquire(5, TimeUnit.SECONDS))
+        // Pings and messages this version doesn't know are not delivered; the rest is, in order.
+        control.reply(ControlMessage.Ping.encode())
+        control.reply("""{"type":"future"}""")
+        val answer = ControlMessage.Answer("v=0\r\na=answer\r\n")
+        val candidate = ControlMessage.Candidate("candidate:1 1 udp 1 10.0.0.2 1 typ host", "0", 0)
+        control.reply(answer.encode())
+        control.reply(candidate.encode())
+        assertEquals(answer, received.poll(5, TimeUnit.SECONDS))
+        assertEquals(candidate, received.poll(5, TimeUnit.SECONDS))
+        assertNull(received.poll(200, TimeUnit.MILLISECONDS))
     }
 
-    /** Sends frames of [sizes] back-to-back (the first two are keyframes) and returns the IDs the Mac would deliver. */
-    private fun deliveredFrameIDs(sizes: List<Int>): List<Int> {
-        val keyframeRequests = Semaphore(0)
-        // No backlog dropping: this checks the order Kwik puts datagrams on the wire.
-        val streamClient = makeClient(onKeyframeRequest = { keyframeRequests.release() }, backlogLimitBytes = 1L shl 40)
+    @Test
+    fun pingsEverySecondWhileConnected() {
+        val streamClient = makeClient()
         streamClient.start()
-        val peer = acceptStreaming(keyframeRequests)
-        sizes.forEachIndexed { index, size ->
-            streamClient.send(ByteArray(size) { (it % 251).toByte() }, isKeyframe = index < 2)
-        }
-        val frames = InOrderReassembler(peer.datagrams)
-        return generateSequence { frames.next(timeoutMillis = 3_000) }.take(sizes.size).map { it.frameID }.toList()
+        val control = acceptConnected(streamClient)
+        // The Mac drops a sender that is silent for 5 s.
+        val started = System.nanoTime()
+        repeat(3) { assertEquals(ControlMessage.Ping, control.readMessage(includePings = true)) }
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 4_000)
     }
 
     @Test
-    fun framesArriveInOrderWhenTheSendQueueBacksUp() {
-        // Two IDRs are far beyond the initial congestion window, so most datagrams wait in Kwik's queue (LIFO with
-        // sendDatagram: frame 0 never completes).
-        val sizes = listOf(150_000, 150_000) + List(5) { 8_000 }
-        assertEquals(sizes.indices.toList(), deliveredFrameIDs(sizes))
-    }
-
-    @Test
-    fun smallDatagramsDoNotOvertakeQueuedFullSizeOnes() {
-        // Deltas smaller than one chunk fit space a full-size chunk doesn't; Kwik's first-fit queue would send them
-        // first even with FIFO (addLast) requests.
-        val sizes = listOf(150_000, 150_000) + List(20) { 200 + it * 97 }
-        assertEquals(sizes.indices.toList(), deliveredFrameIDs(sizes))
-    }
-
-    @Test
-    fun reconnectRestartsFrameIDsWithAKeyframe() {
-        val keyframeRequests = Semaphore(0)
-        val streamClient = makeClient(onKeyframeRequest = { keyframeRequests.release() })
+    fun reconnectsAfterTheMacDropsTheConnection() {
+        val streamClient = makeClient()
         streamClient.start()
-        val keyframe = ByteArray(3_000) { it.toByte() }
-        val delta = byteArrayOf(0, 0, 0, 1, 0x02, 0x01, 0x55)
-
-        val first = acceptStreaming(keyframeRequests)
-        streamClient.send(keyframe, isKeyframe = true)
-        streamClient.send(delta, isKeyframe = false)
-        InOrderReassembler(first.datagrams).run {
-            assertNext(frameID = 0, isKeyframe = true, data = keyframe)
-            assertNext(frameID = 1, isKeyframe = false, data = delta)
-        }
-        first.connection.close()
-
-        val second = acceptStreaming(keyframeRequests)
-        streamClient.send(delta, isKeyframe = false) // Dropped: the new connection starts with a keyframe.
-        streamClient.send(keyframe, isKeyframe = true)
-        streamClient.send(delta, isKeyframe = false)
-        InOrderReassembler(second.datagrams).run {
-            assertNext(frameID = 0, isKeyframe = true, data = keyframe)
-            assertNext(frameID = 1, isKeyframe = false, data = delta)
-        }
+        acceptConnected(streamClient)
+        streamClient.reconnect()
+        // A new connection with a new hello: the Mac starts a new WebRTC session on it.
+        val control = acceptConnected(streamClient)
+        val offer = ControlMessage.Offer("v=0\r\n")
+        streamClient.send(offer)
+        assertEquals(offer, control.readMessage())
     }
 
     @Test

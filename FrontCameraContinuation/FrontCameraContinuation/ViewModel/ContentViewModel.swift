@@ -25,6 +25,7 @@ final class ContentViewModel {
         static let streamSize = "streamSize"
         static let cameraPosition = "cameraPosition"
         static let autoStartStreaming = "autoStartStreaming"
+        static let microphoneMuted = "microphoneMuted"
         static let defaultPortString = "9999"
         static let defaultPort: UInt16 = 9999
     }
@@ -79,6 +80,20 @@ final class ContentViewModel {
         }
     }
 
+    /// The phone keeps sending audio frames, but silent ones.
+    var isMicrophoneMuted: Bool {
+        didSet {
+            guard oldValue != isMicrophoneMuted else {
+                return
+            }
+            defaults.set(isMicrophoneMuted, forKey: Constants.microphoneMuted)
+            cameraStreamer.isMicrophoneMuted = isMicrophoneMuted
+        }
+    }
+
+    /// The user turned microphone access off in Settings; streams carry video only.
+    private(set) var isMicrophoneAccessDenied = AVAudioApplication.shared.recordPermission == .denied
+
     var showFullScreenPreview = false
     var isScanningPairingCode = false
     /// Code found by the scanner; shown for confirmation once the scanner has fully closed.
@@ -130,6 +145,8 @@ final class ContentViewModel {
         streamSize = defaults.object(forKey: Constants.streamSize) != nil ? StreamSize(rawValue: defaults.integer(forKey: Constants.streamSize)) ?? .hd720 : .hd720
         cameraPosition = defaults.object(forKey: Constants.cameraPosition) != nil ? CameraPosition(rawValue: defaults.integer(forKey: Constants.cameraPosition)) ?? .front : .front
         autoStartStreaming = defaults.bool(forKey: Constants.autoStartStreaming)
+        isMicrophoneMuted = defaults.bool(forKey: Constants.microphoneMuted)
+        cameraStreamer.isMicrophoneMuted = isMicrophoneMuted
         bind()
     }
 
@@ -423,6 +440,7 @@ final class ContentViewModel {
             }
             return
         }
+        refreshMicrophoneAccess()
         pipController.stopPIP()
     }
 
@@ -461,6 +479,22 @@ final class ContentViewModel {
         StreamSize.allCases.filter { cameraStreamer.session.canSetSessionPreset($0.sessionPreset) }
     }
     
+    /// Mutes or unmutes; without microphone access, opens Settings to grant it.
+    func toggleMicrophone() {
+        refreshMicrophoneAccess()
+        guard !isMicrophoneAccessDenied else {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+            return
+        }
+        isMicrophoneMuted.toggle()
+    }
+
+    private func refreshMicrophoneAccess() {
+        isMicrophoneAccessDenied = AVAudioApplication.shared.recordPermission == .denied
+    }
+
     func toggleCameraPosition() {
         switch cameraPosition {
         case .front:
@@ -489,6 +523,7 @@ final class ContentViewModel {
                 streamStatus = .connecting
             }
         case .connected:
+            refreshMicrophoneAccess()
             completePendingPairing()
             streamStatus = .streaming
         case .failed:

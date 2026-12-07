@@ -101,6 +101,13 @@ struct ContentView: View {
         }
     }
     
+    private var microphoneTitle: String {
+        if viewModel.isMicrophoneAccessDenied {
+            return "Mic Off"
+        }
+        return viewModel.isMicrophoneMuted ? "Muted" : "Mic On"
+    }
+
     private func toogleFullScreenPreview() {
         viewModel.showFullScreenPreview.toggle()
     }
@@ -151,6 +158,18 @@ struct ContentView: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .stroke(fieldBorderColor, lineWidth: 1)
                     }
+
+                    Button(microphoneTitle, systemImage: viewModel.isMicrophoneMuted || viewModel.isMicrophoneAccessDenied ? "mic.slash.fill" : "mic.fill") {
+                        viewModel.toggleMicrophone()
+                    }
+                    .padding(8)
+                    .tint(primaryTextColor)
+                    .background(fieldBackgroundColor, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(fieldBorderColor, lineWidth: 1)
+                    }
+                    .accessibilityHint(viewModel.isMicrophoneAccessDenied ? "Opens Settings to allow microphone access" : "Mutes or unmutes the microphone")
                 }.layoutPriority(1)
                 
                 Spacer(minLength: 0)
