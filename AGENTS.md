@@ -4,7 +4,7 @@ This file gives coding agents a fast, practical orientation for this repository.
 
 ## What This Project Is
 
-`iPhoneFrontCameraAsWebcam` turns an iPhone front camera feed into a virtual webcam on macOS.
+`MobileCameraAsWebcam` turns an iPhone or Android phone camera feed into a virtual webcam on macOS. There are two senders: the iPhone app and the Android app.
 
 Main pieces:
 

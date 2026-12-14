@@ -1,32 +1,33 @@
 # Cam2Camera
 
-Use an iPhone front camera as a virtual webcam on a Mac over your local network.
+Use an iPhone or Android phone camera as a virtual webcam on a Mac over your local network.
 
 The project contains:
 
 - `Cam2Camera`: the iPhone app that captures the front camera, shows a live preview, and streams it to your Mac over WebRTC, paired and signaled over QUIC with a pinned server certificate
 - `Cam2Camera`: the macOS app that receives and previews the stream, terminates the TLS session, installs the virtual camera system extension, and pushes decoded frames into the virtual camera sink stream
+- `android/`: the Android sender app (Kotlin, Jetpack Compose) that does the same as the iPhone app over the same protocol; see [Android Sender](#android-sender)
 - `VirtualCameraExtension`: the macOS system extension that exposes the virtual camera to apps like Zoom and bridges the sink stream to the source stream apps actually read from
 
 ## How It Works
 
 1. Run `Cam2Camera` on your Mac.
 2. Install and activate the virtual camera from the Mac app.
-3. Run `Cam2Camera` on your iPhone.
-4. Use the LAN IP address and port shown in the Mac app, then enter them in the iPhone app (if they don't match)
-5. Start streaming from the iPhone.
+3. Run `Cam2Camera` on your iPhone, or the Android sender app on your Android phone.
+4. Pair the phone with the Mac by scanning the QR code shown in the Mac app (first time only).
+5. Start streaming from the phone.
 6. Select the virtual camera ("Cam2Mac Camera") in Zoom, Meet, QuickTime, or another camera app on macOS.
 
 ### Virtual Camera Architecture
 
 The virtual camera uses two CoreMediaIO streams:
 
-- a `sink stream`, written by `Cam2Camera`, which delivers decoded frames from the iPhone feed into the virtual camera device
+- a `sink stream`, written by `Cam2Camera`, which delivers decoded frames from the phone feed into the virtual camera device
 - a `source stream`, exposed by `VirtualCameraExtension`, which is the camera stream Zoom and other macOS apps consume
 
 In other words:
 
-1. iPhone captures and sends H.264 video over WebRTC on the LAN, set up through a certificate-secured QUIC session
+1. The iPhone or Android phone captures and sends H.264 video over WebRTC on the LAN, set up through a certificate-secured QUIC session
 2. `Cam2Camera` receives and decodes the frames
 3. `Cam2Camera` writes those frames into the virtual camera sink stream
 4. `VirtualCameraExtension` forwards them to the source stream
@@ -39,10 +40,10 @@ In other words:
 ## Requirements
 
 - Xcode 17 or newer
-- A physical iPhone for the sender app
+- A physical iPhone for the iOS sender app, or an Android 10+ phone for the Android sender app (built with JDK 17 and the Android SDK)
 - A Mac that can run a Camera Extension / System Extension
-- iPhone and Mac connected to the same local network
-- An Apple development signing setup that can build both the iOS app and the macOS system extension
+- Phone and Mac connected to the same local network (an iPhone can also use AWDL, see below)
+- An Apple development signing setup that can build the macOS system extension (and the iOS app, if you use an iPhone)
 
 ## Project Structure
 
@@ -51,6 +52,10 @@ FrontCameraContinuation/
   FrontCameraContinuation/   iPhone sender app (`Cam2Camera` display name)
   TCPServer/                 macOS receiver + virtual camera installer (`Cam2Camera` display name)
   VirtualCameraExtension/    CoreMediaIO camera extension
+android/                     Android sender app
+Transport/                   shared QUIC control channel and pairing (Swift package)
+Media/                       shared WebRTC sender/receiver (Swift package)
+AudioDriver/                 Cam2Mac Microphone virtual audio device
 scripts/
   install_cam2mac_app.sh
   install_and_launch_cam2mac.sh
@@ -129,6 +134,8 @@ You can also use `Uninstall Virtual Camera` from the same Mac app later if neede
 
 ### 4. Build and Run the iPhone App
 
+To use an Android phone instead, see [Android Sender](#android-sender).
+
 Build the `FrontCameraContinuation` scheme in Xcode, then run it on a physical iPhone. The installed iPhone app is named `Cam2Camera`.
 
 Terminal build example:
@@ -167,14 +174,14 @@ When first launched on iPhone, allow camera access.
 ### On the Mac
 
 1. Open `Cam2Camera.app`
-2. Click `Start` to start listening for the iPhone stream
+2. Click `Start` to start listening for the phone stream
 3. If not already installed, click `Install Virtual Camera`
 4. Keep `Cam2Camera.app` running
 
 The Mac app shows:
 
 - the live decoded preview
-- the Mac LAN IP address and port to use from the iPhone app
+- the Mac LAN IP address and port to use from the phone app
 - listener status
 - connection status
 - virtual camera installation status
@@ -189,14 +196,18 @@ The Mac app shows:
 
 The iPhone app includes a local preview so you can frame the shot before or during streaming.
 
+### On an Android Phone
+
+The Android app works the same way: pair once by scanning the Mac's QR code, choose the camera and resolution, and start streaming. See [Android Sender](#android-sender).
+
 ## Pairing and Discovery
 
-You don't type an IP address. The Mac advertises itself over Bonjour (`_cam2mac._udp`) on the local network, and the paired iPhone finds it by name. The Mac's IP can change freely.
+You don't type an IP address. The Mac advertises itself over Bonjour (`_cam2mac._udp`) on the local network, and the paired phone finds it by name. The Mac's IP can change freely.
 
-- Pairing is done once per iPhone. The QR code holds the Mac's certificate fingerprint and a one-time token that expires after 5 minutes. You can also scan it with the system Camera app, which opens Cam2Mac through the `cam2mac://` link.
-- The iPhone and Mac connect over the same Wi-Fi network, or directly over Apple peer-to-peer Wi-Fi (AWDL, the AirDrop link) when they're nearby with Wi-Fi turned on but not on a shared network. Wi-Fi Aware isn't used because macOS doesn't support it.
-- Paired iPhones are listed in the Mac app, where you can remove them. A removed iPhone is refused until it pairs again.
-- If Bonjour is blocked on your network, open `Manual Address` in the iPhone app and enter the Mac's LAN IP (shown in the Mac app). Pairing is still required.
+- Pairing is done once per phone. The QR code holds the Mac's certificate fingerprint and a one-time token that expires after 5 minutes. You can also scan it with the system Camera app, which opens Cam2Mac through the `cam2mac://` link.
+- The phone and Mac connect over the same Wi-Fi network. An iPhone can also connect directly over Apple peer-to-peer Wi-Fi (AWDL, the AirDrop link) when they're nearby with Wi-Fi turned on but not on a shared network. Wi-Fi Aware isn't used because macOS doesn't support it.
+- Paired phones are listed in the Mac app, where you can remove them. A removed phone is refused until it pairs again.
+- If Bonjour is blocked on your network, open `Manual Address` in the phone app and enter the Mac's LAN IP (shown in the Mac app). Pairing is still required.
 
 ## Default Port
 
@@ -206,7 +217,7 @@ The current default port used by the project is:
 9999
 ```
 
-The Mac app listens on that port by default, and the iPhone UI also defaults to `9999`.
+The Mac app listens on that port by default, and the iPhone and Android apps also default to `9999`.
 
 ## Transport Security
 
@@ -228,7 +239,7 @@ The current defaults live in:
 - `Transport/Sources/Transport/Pairing.swift`
 - `FrontCameraContinuation/TCPServer/Model/MacIdentityStore.swift` and `PairingAuthority.swift`
 
-If you change Transport networking code, rebuild both the iPhone app and the Mac app.
+If you change Transport networking code, rebuild both the phone apps and the Mac app, and keep the Android implementation in sync (`ProtocolFixtures/` holds the shared golden cases).
 
 ## Android Sender
 
@@ -248,7 +259,7 @@ cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
 
 ## Using the Virtual Camera in Zoom
 
-After `Cam2Camera` is running, the virtual camera is installed, and the iPhone stream is active:
+After `Cam2Camera` is running, the virtual camera is installed, and the phone stream is active:
 
 1. Open Zoom
 2. Go to `Settings` -> `Video`
@@ -263,11 +274,10 @@ Use this order for the smoothest setup:
 1. Launch `Cam2Camera.app` on the Mac
 2. Click `Start`
 3. Install the virtual camera if needed
-4. Launch the iPhone app
-5. Read the Mac LAN IP and port from `Cam2Camera.app`
-6. Enter that address and port in the iPhone app
-7. Tap `Start Stream`
-8. Select the virtual camera in Zoom or another app
+4. Launch the iPhone or Android app
+5. Pair the phone by scanning the QR code from `Cam2Camera.app` (first time only)
+6. Tap `Start Stream`
+7. Select the virtual camera in Zoom or another app
 
 ## Troubleshooting
 
@@ -275,15 +285,15 @@ Use this order for the smoothest setup:
 
 - Make sure `Cam2Camera.app` is running
 - Make sure the Mac listener is started
-- Confirm the iPhone is using the correct LAN IP address
-- Confirm both devices are on the same network, or nearby with Wi-Fi turned on
+- Confirm the phone is paired, or, with a manual address, that it uses the correct LAN IP address
+- Confirm both devices are on the same network (an iPhone may also be nearby with Wi-Fi turned on)
 - Confirm the port matches on both sides
 
 ### No video in Zoom
 
 - Make sure the virtual camera is installed and activated
 - Keep `Cam2Camera.app` running while Zoom is open
-- Start the iPhone stream before or while Zoom is selecting the camera
+- Start the phone stream before or while Zoom is selecting the camera
 - Make sure the Mac app is actively feeding the sink stream, not just sitting idle
 - Re-select the virtual camera in Zoom settings if needed
 
@@ -298,7 +308,7 @@ Use this order for the smoothest setup:
 ## Notes
 
 - This project is meant for development and local use
-- It currently uses a direct local-network connection from iPhone to Mac
+- It currently uses a direct local-network connection from the phone (iPhone or Android) to the Mac
 - The preview in the Mac app is useful for checking that frames are arriving even before opening Zoom
 
 ## Acknowledgements
