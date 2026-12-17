@@ -562,21 +562,33 @@ final class ConnectViewModel {
         }
     }
 
-    /// Asks for the FFmpeg program (Homebrew puts it in /opt/homebrew/bin), then checks it.
+    /// Asks for the Homebrew folder (or a self-contained ffmpeg file), then checks its ffmpeg.
     func chooseFFmpeg() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin", isDirectory: true)
-        panel.message = "Choose the ffmpeg program. Homebrew installs it in /opt/homebrew/bin."
-        panel.prompt = "Use FFmpeg"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // The sandbox can't look there before the user picks it, so go by the Mac's architecture.
+        #if arch(arm64)
+        let homebrew = "/opt/homebrew"
+        #else
+        let homebrew = "/usr/local"
+        #endif
+        panel.directoryURL = URL(fileURLWithPath: homebrew, isDirectory: true)
+        panel.message = "Choose your Homebrew folder (\(homebrew)) so Cam2Mac can run its ffmpeg. "
+            + "Cam2Mac only reads it."
+        panel.prompt = "Use This Folder"
+        guard panel.runModal() == .OK, let location = panel.url else { return }
+        guard FFmpegLocationStore.executable(in: location) != nil else {
+            ffmpegCapabilities = nil
+            ffmpegDescription = "No ffmpeg in \(location.path)/bin: install it with `brew install ffmpeg`"
+            return
+        }
         do {
-            try FFmpegLocationStore.save(url, defaults: defaults)
+            try FFmpegLocationStore.save(location, defaults: defaults)
         } catch {
             ffmpegCapabilities = nil
-            ffmpegDescription = "Can't keep access to \(url.path): \(error.localizedDescription)"
+            ffmpegDescription = "Can't keep access to \(location.path): \(error.localizedDescription)"
             return
         }
         manager.recording.ffmpegExecutable = FFmpegLocationStore.resolve(defaults: defaults)
