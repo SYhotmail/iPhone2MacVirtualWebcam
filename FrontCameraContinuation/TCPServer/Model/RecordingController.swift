@@ -16,7 +16,7 @@ struct RecordingStatus: Equatable, Sendable {
     enum FFmpegStatus: Equatable, Sendable {
         /// Pushing to the (redacted) URL.
         case streaming(String)
-        /// Not started: FFmpeg or Docker isn't usable, or the URL is invalid.
+        /// Not started: FFmpeg isn't chosen or usable, or the URL is invalid.
         case unavailable(String)
         /// Started, then FFmpeg exited.
         case failed(String)
@@ -66,6 +66,9 @@ final class RecordingController: Sendable {
     private let phase = Mutex(Phase.idle)
     private let generation = Mutex(0)
     private let currentSettings: Mutex<RecordingSettings>
+    private let ffmpegSetup = Mutex<(executable: URL?, target: StreamTarget?)>((nil, nil))
+    /// Probe results per FFmpeg program, for this app run.
+    private let probes = Mutex([URL: FFmpegCapabilities]())
 
     init(settings: RecordingSettings = RecordingSettings()) {
         currentSettings = Mutex(settings)
@@ -77,6 +80,37 @@ final class RecordingController: Sendable {
     var settings: RecordingSettings {
         get { currentSettings.withLock { $0 } }
         set { currentSettings.withLock { $0 = newValue } }
+    }
+
+    /// The FFmpeg program to stream with (already accessible to the sandbox).
+    var ffmpegExecutable: URL? {
+        get { ffmpegSetup.withLock { $0.executable } }
+        set { ffmpegSetup.withLock { $0.executable = newValue } }
+    }
+
+    /// Where FFmpeg streams to; nil when the URL is missing or unsupported.
+    var streamTarget: StreamTarget? {
+        get { ffmpegSetup.withLock { $0.target } }
+        set { ffmpegSetup.withLock { $0.target = newValue } }
+    }
+
+    /// What `executable` can do, probed once per app run unless `refresh`.
+    func probeFFmpeg(_ executable: URL, refresh: Bool = false) async throws(FFmpegProbeError) -> FFmpegCapabilities {
+        if !refresh, let cached = probes.withLock({ $0[executable] }) {
+            return cached
+        }
+        let capabilities = try await FFmpegProbe.probe(executableURL: executable)
+        probes.withLock { $0[executable] = capabilities }
+        return capabilities
+    }
+
+    static func describe(_ error: FFmpegProbeError) -> String {
+        switch error {
+        case .notFound:
+            "FFmpeg isn't where it was: choose it again"
+        case .notRunnable(let line):
+            "FFmpeg doesn't run: \(line)"
+        }
     }
 
     /// Where the HLS stream is served, by this Mac's Bonjour name.
@@ -179,6 +213,14 @@ final class RecordingController: Sendable {
             }
         }
 
+        if settings.streamWithFFmpeg {
+            let (forwarder, ffmpegStatus) = await makeForwarder()
+            if let forwarder {
+                consumers.append(forwarder)
+            }
+            newStatus.ffmpeg = ffmpegStatus
+        }
+
         let session = Session(encoder: SegmentEncoder(consumers: consumers), hlsServer: hlsServer,
                               hlsDirectory: hlsDirectory)
         let hasConsumers = !consumers.isEmpty
@@ -201,16 +243,53 @@ final class RecordingController: Sendable {
         publish(newStatus)
     }
 
+    private func makeForwarder() async -> (FFmpegForwarder?, RecordingStatus.FFmpegStatus) {
+        let (executable, target) = ffmpegSetup.withLock { ($0.executable, $0.target) }
+        guard let executable else {
+            return (nil, .unavailable("Choose the FFmpeg program first"))
+        }
+        guard let target else {
+            return (nil, .unavailable("Enter an rtmp, rtmps, rtp, srt or udp URL"))
+        }
+        let capabilities: FFmpegCapabilities
+        do {
+            capabilities = try await probeFFmpeg(executable)
+        } catch {
+            return (nil, .unavailable(Self.describe(error)))
+        }
+        let missing = capabilities.missing(for: target)
+        guard missing.isEmpty else {
+            return (nil, .unavailable("This FFmpeg lacks \(missing.joined(separator: ", "))"))
+        }
+        do {
+            let forwarder = try FFmpegForwarder(executableURL: executable, target: target) { [weak self] exit in
+                guard !exit.wasRequested else { return }
+                self?.updateStatus { status in
+                    status.ffmpeg = .failed(exit.lastErrorLines.last ?? "FFmpeg exited with status \(exit.status)")
+                }
+            }
+            return (forwarder, .streaming(target.redacted))
+        } catch {
+            return (nil, .unavailable("Can't start FFmpeg: \(error.localizedDescription)"))
+        }
+    }
+
     private func reportFileError(_ error: any Error) {
-        var failed = status.withLock { $0 }
-        failed.fileURL = nil
-        failed.error = "Recording stopped: \(error.localizedDescription)"
-        publish(failed)
+        updateStatus { status in
+            status.fileURL = nil
+            status.error = "Recording stopped: \(error.localizedDescription)"
+        }
     }
 
     private func publish(_ newStatus: RecordingStatus) {
-        status.withLock { $0 = newStatus }
-        statusContinuation.yield(newStatus)
+        updateStatus { $0 = newStatus }
+    }
+
+    private func updateStatus(_ change: (inout RecordingStatus) -> Void) {
+        status.withLock { status in
+            change(&status)
+            statusContinuation.yield(status)
+        }
     }
 
     private static func fileName(for date: Date) -> String {

@@ -10,6 +10,7 @@ import SwiftUI
 struct ConnectView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var viewModel: ConnectViewModel
+    @State private var isStreamURLRevealed = false
 
     private var palette: ConnectViewPalette {
         ConnectViewPalette(colorScheme: colorScheme)
@@ -344,6 +345,8 @@ struct ConnectView: View {
                 .padding(.leading, 20)
             }
 
+            ffmpegSection
+
             if let summary = recordingSummary {
                 Label(summary, systemImage: "record.circle")
                     .font(.caption.weight(.semibold))
@@ -359,6 +362,86 @@ struct ConnectView: View {
     }
 
     /// "Recording — <file> · HLS on" while a phone streams with an output on.
+    private var ffmpegSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: $viewModel.streamWithFFmpeg) {
+                Text("Stream with FFmpeg (RTMP, RTP, SRT, UDP)")
+                    .font(.footnote)
+                    .foregroundStyle(palette.primaryText)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(viewModel.ffmpegCapabilities == nil && !viewModel.streamWithFFmpeg)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("FFmpeg: \(viewModel.ffmpegDescription)")
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+
+                    Spacer()
+
+                    Button("Choose…", action: viewModel.chooseFFmpeg)
+                        .font(.caption)
+
+                    Button("Check Again", systemImage: "arrow.clockwise") {
+                        viewModel.checkFFmpeg(refresh: true)
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+                    .help("Check FFmpeg again")
+                }
+
+                HStack(spacing: 6) {
+                    Group {
+                        if isStreamURLRevealed {
+                            TextField("rtmp://server/app/stream-key", text: $viewModel.streamURL)
+                        } else {
+                            SecureField("rtmp://server/app/stream-key", text: $viewModel.streamURL)
+                        }
+                    }
+                    .font(.caption.monospaced())
+                    .textFieldStyle(.roundedBorder)
+
+                    Button(isStreamURLRevealed ? "Hide" : "Show",
+                           systemImage: isStreamURLRevealed ? "eye.slash" : "eye") {
+                        isStreamURLRevealed.toggle()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+                    .help(isStreamURLRevealed ? "Hide the URL" : "Show the URL")
+                }
+
+                if !viewModel.streamURL.isEmpty && !viewModel.isStreamURLValid {
+                    Text("Use an rtmp, rtmps, rtp, srt or udp URL with a host.")
+                        .font(.caption)
+                        .foregroundStyle(palette.cautionColor)
+                } else if !viewModel.ffmpegMissing.isEmpty {
+                    Text("This FFmpeg lacks \(viewModel.ffmpegMissing.joined(separator: ", ")).")
+                        .font(.caption)
+                        .foregroundStyle(palette.cautionColor)
+                }
+            }
+            .padding(.leading, 20)
+
+            switch viewModel.recordingStatus.ffmpeg {
+            case .unavailable(let reason):
+                Label("FFmpeg didn't start: \(reason)", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            case .failed(let reason):
+                Label("FFmpeg stopped: \(reason)", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            case .streaming, nil:
+                EmptyView()
+            }
+        }
+    }
+
     private var recordingSummary: String? {
         let status = viewModel.recordingStatus
         var parts = [String]()
@@ -367,6 +450,9 @@ struct ConnectView: View {
         }
         if status.isServingHLS {
             parts.append("HLS on")
+        }
+        if case .streaming(let destination) = status.ffmpeg {
+            parts.append("FFmpeg → \(destination)")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
