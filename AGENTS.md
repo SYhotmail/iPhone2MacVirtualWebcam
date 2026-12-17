@@ -15,6 +15,7 @@ Main pieces:
 - `Transport`: shared networking/transport package (pairing and the QUIC control channel)
 - `AudioDriver`: the "Cam2Mac Microphone" virtual microphone (a Core Audio AudioServerPlugIn in C, built and installed with its shell scripts)
 - `Media`: shared WebRTC package (`MediaSender` on the iPhone, `MediaReceiver` on the Mac), built on LiveKit's `webrtc-xcframework`
+- `Recording`: Mac-side recording and streaming package (fMP4 encoder, file and HLS writers, HLS server, FFmpeg forwarder)
 
 ## Current Transport Design
 
@@ -87,6 +88,21 @@ This logic lives in:
 
 - `Transport/Sources/Transport/FrameStreamServer.swift`
 
+## Recording and Streaming
+
+The Mac can save, serve and forward what it receives; three checkboxes in Cam2Mac, applied from the next phone stream:
+
+- **Encode once.** `SegmentEncoder` (`Recording`) runs `AVAssetWriter` in HLS segment mode: H.264 + AAC, ~1 s fragmented-MP4 segments. The init segment plus the media segments back to back are a playable MP4, so every output takes the same bytes.
+- **Source.** The effect-processed frames the virtual camera gets (`ServerManager` → `RecordingController.videoFrame`, 1280×720 BGRA, host-clock PTS) and the phone's decoded audio. A 10 ms loop writes audio from `AudioPump`, padding with silence, so the audio track is continuous even when the phone sends none.
+- **Outputs** are `SegmentConsumer`s, each fed through its own `AsyncStream`, so a slow one delays only itself:
+  - `FileSegmentWriter`: `~/Movies/Cam2Mac/Cam2Mac-<date>.mp4` (the `assets.movies.read-write` entitlement).
+  - `HLSPlaylistWriter` + `HLSServer`: `live.m3u8` (fMP4, 6-segment window) served over plain HTTP on port 8080, `http://<mac>.local:8080/live.m3u8`.
+  - `FFmpegForwarder`: pipes the fMP4 into `ffmpeg -f mp4 -i pipe:0 -map 0 -c copy -f <fmt> <url>`. Format by scheme: rtmp/rtmps → flv, rtp → rtp_mpegts, srt/udp → mpegts; udp gets `pkt_size=1316` so datagrams hold whole TS packets. FFmpeg exiting early stops only this output.
+- **FFmpeg is the user's installed binary**, chosen once in an open panel and kept as a security-scoped bookmark (`FFmpegLocationStore`, `files.bookmarks.app-scope`). The app stays sandboxed: Docker can't be used, because the sandbox denies connecting to Docker's socket even with file exceptions. The stream URL (often carrying a stream key) is in the Keychain (`StreamURLStore`, service `by.sy.TCPServer.ffmpeg-url`) and is redacted in the UI and logs.
+- `FFmpegProbe` checks the binary (mov demuxer, the muxer and output protocol for the URL) before each session; results are cached per app run.
+- New code in `Recording` uses Swift 6 concurrency: actors on their own serial queues for blocking I/O, `Mutex`/unfair lock for synchronous state, no `@unchecked Sendable`.
+- `cd Recording && swift test` runs the FFmpeg tests with an installed ffmpeg and, if Docker Desktop is running, with `jrottenberg/ffmpeg:9.1-alpine` through a wrapper script; without either they're skipped.
+
 ## Protocol Fixtures
 
 `ProtocolFixtures/` holds golden wire-protocol cases (pairing hello/reply JSON, QR invitation URLs, stream framing, control messages). The Swift tests (`Transport/Tests/TransportTests/ProtocolFixtureTests.swift`) and the Android tests (`ProtocolFixtureTest.kt`) both read them. When changing the protocol, update the fixture and both implementations together.
@@ -98,6 +114,7 @@ Useful package-level test command:
 ```bash
 cd Transport && swift test
 cd Media && swift test        # WebRTC loopback and end-to-end signaling over the control stream
+cd Recording && swift test    # encoder, file/HLS writers, HLS server, FFmpeg forwarding
 cd android && ./gradlew test assembleDebug
 ```
 
