@@ -587,7 +587,8 @@ final class ConnectViewModel {
     func checkFFmpeg(refresh: Bool = false) {
         guard let executable = manager.recording.ffmpegExecutable else {
             ffmpegCapabilities = nil
-            ffmpegDescription = "Not chosen"
+            let wasChosen = defaults.data(forKey: FFmpegLocationStore.defaultsKey) != nil
+            ffmpegDescription = wasChosen ? RecordingController.describe(.notFound) : "Not chosen"
             return
         }
         ffmpegDescription = "Checking…"

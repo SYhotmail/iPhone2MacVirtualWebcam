@@ -15,8 +15,11 @@ public struct FFmpegExit: Equatable, Sendable {
 ///
 /// When FFmpeg exits early (destination unreachable, wrong key) writes stop, `onExit` reports it once, and the other
 /// outputs carry on. `SIGPIPE` is ignored process-wide, so writing to a dead FFmpeg can't kill the app. The actor
-/// runs on its own serial queue, so a blocking pipe write never occupies the shared concurrency pool.
+/// runs on its own serial queue, so a blocking pipe write never occupies the shared concurrency pool. A write that
+/// stays blocked for `stallTimeout` (FFmpeg alive but the destination stopped reading) stops FFmpeg, so the
+/// forwarder, and `finish`, never hang.
 public actor FFmpegForwarder: SegmentConsumer {
+    static let stallMessage = "The destination stopped accepting data"
     private static let ignoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
 
     private let queue = DispatchSerialQueue(label: "recording.ffmpeg-forwarder")
@@ -30,7 +33,7 @@ public actor FFmpegForwarder: SegmentConsumer {
     }
 
     /// Launches FFmpeg. Throws when it can't be launched.
-    public init(executableURL: URL, target: StreamTarget,
+    public init(executableURL: URL, target: StreamTarget, stallTimeout: Duration = .seconds(10),
                 onExit: @escaping @Sendable (FFmpegExit) -> Void) throws {
         _ = Self.ignoreSIGPIPE
         let log = FFmpegLog(target: target, onExit: onExit)
@@ -52,10 +55,20 @@ public actor FFmpegForwarder: SegmentConsumer {
             log.exited(status: process.terminationStatus)
         }
         try process.run()
+        Task { [process] in
+            while !log.hasExited {
+                try? await Task.sleep(for: stallTimeout / 4)
+                guard log.isWriteBlocked(longerThan: stallTimeout), process.isRunning else { continue }
+                log.markStalled(Self.stallMessage)
+                process.terminate()
+            }
+        }
     }
 
     public func receive(_ segment: MediaSegment) {
         guard isWritable, !log.hasExited else { return }
+        log.setWriteStarted(.now)
+        defer { log.setWriteStarted(nil) }
         do {
             try input.fileHandleForWriting.write(contentsOf: segment.data)
         } catch {
@@ -77,7 +90,8 @@ public actor FFmpegForwarder: SegmentConsumer {
     }
 }
 
-/// FFmpeg's error output and exit, collected from its pipe and termination handlers.
+/// FFmpeg's error output and exit, collected from its pipe and termination handlers, and when the write in progress
+/// started (for the stall check).
 private final class FFmpegLog: Sendable {
     private static let maximumLines = 20
 
@@ -85,6 +99,8 @@ private final class FFmpegLog: Sendable {
         var lines = [String]()
         var partialLine = ""
         var wasRequested = false
+        var stallNote: String?
+        var writeStarted: ContinuousClock.Instant?
         var exit: FFmpegExit?
         var waiters = [CheckedContinuation<Void, Never>]()
     }
@@ -106,6 +122,20 @@ private final class FFmpegLog: Sendable {
         state.withLock { $0.wasRequested = $0.exit == nil }
     }
 
+    func setWriteStarted(_ instant: ContinuousClock.Instant?) {
+        state.withLock { $0.writeStarted = instant }
+    }
+
+    func isWriteBlocked(longerThan limit: Duration) -> Bool {
+        state.withLock { state in
+            state.writeStarted.map { $0.duration(to: .now) > limit } ?? false
+        }
+    }
+
+    func markStalled(_ note: String) {
+        state.withLock { $0.stallNote = note }
+    }
+
     func collect(_ data: Data) {
         guard !data.isEmpty else { return }
         let text = String(decoding: data, as: UTF8.self)
@@ -122,6 +152,9 @@ private final class FFmpegLog: Sendable {
             if !state.partialLine.isEmpty {
                 state.lines.append(target.redact(state.partialLine))
                 state.partialLine = ""
+            }
+            if let note = state.stallNote {
+                state.lines.append(note)
             }
             let exit = FFmpegExit(status: status, lastErrorLines: Array(state.lines.suffix(Self.maximumLines)),
                                   wasRequested: state.wasRequested)

@@ -98,6 +98,7 @@ final class ServerManager: @unchecked Sendable {
             return !marked
         }
         if isFirstFrame {
+            recording.streamStarted()
             Task { await streamServer.markStreaming() }
         }
         let size = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
@@ -308,7 +309,7 @@ final class ServerManager: @unchecked Sendable {
         hasLoggedAudio.withLock { $0 = false }
         microphoneFeed.stop()
         clearPendingDecodedFrames()
-        Task { [recording] in await recording.streamEnded() }
+        recording.streamEnded()
     }
     
     func stop() {
@@ -320,7 +321,7 @@ final class ServerManager: @unchecked Sendable {
         microphoneFeed.stop()
         hasLoggedAudio.withLock { $0 = false }
         Task {
-            await recording.streamEnded()
+            await recording.streamEnded().value
             await stopCore()
         }
     }

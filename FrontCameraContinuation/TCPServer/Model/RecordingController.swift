@@ -39,14 +39,17 @@ struct RecordingStatus: Equatable, Sendable {
 
 /// Records and streams the phone, one session per phone stream.
 ///
-/// The first effect-processed frame of a stream starts a session when any output is on: a `SegmentEncoder`
-/// feeding the enabled outputs. Frames arriving while the session starts are dropped. `streamEnded()` finishes
-/// it. Settings changes apply from the next phone stream. Nothing here throws into the receiver: problems become
+/// `streamStarted()` marks a phone stream; its first effect-processed frame then starts a session when any output
+/// is on: a `SegmentEncoder` feeding the enabled outputs. Frames arriving while the session starts, or after the
+/// stream ended, are dropped. `streamEnded()` finishes the session. Settings changes apply from the next phone stream. Nothing here throws into the receiver: problems become
 /// `RecordingStatus` values, delivered through `statusUpdates`.
 nonisolated
 final class RecordingController: Sendable {
     private enum Phase: Sendable {
+        /// No phone stream.
         case idle
+        /// A phone stream started; its first frame starts a session.
+        case waiting
         case starting(generation: Int)
         case active(Session)
         /// No output could start for this phone stream; waits for the stream to end.
@@ -133,9 +136,9 @@ final class RecordingController: Sendable {
             switch phase {
             case .active(let session):
                 return .append(session.encoder)
-            case .starting, .unavailable:
+            case .idle, .starting, .unavailable:
                 return .drop
-            case .idle:
+            case .waiting:
                 guard settings.isEnabled else { return .drop }
                 let next = generation.withLock { value in
                     value += 1
@@ -163,28 +166,44 @@ final class RecordingController: Sendable {
         }
     }
 
-    /// The phone's stream ended: finishes the session, if any.
-    func streamEnded() async {
+    /// A phone stream started (its first decoded frame is on the way).
+    func streamStarted() {
+        phase.withLock { phase in
+            if case .idle = phase { phase = .waiting }
+        }
+    }
+
+    /// The phone's stream ended: from now on frames are dropped; the returned task finishes the session, if any.
+    @discardableResult
+    func streamEnded() -> Task<Void, Never> {
         let ended: Session? = phase.withLock { phase in
             defer { phase = .idle }
             if case .active(let session) = phase { return session }
             return nil
         }
-        guard let ended else { return }
-        await ended.encoder.finish()
-        ended.hlsServer?.stop()
-        if let directory = ended.hlsDirectory {
-            try? FileManager.default.removeItem(at: directory)
+        guard let ended else { return Task {} }
+        return Task {
+            await Self.close(ended)
+            publish(RecordingStatus())
         }
-        publish(RecordingStatus())
     }
 
     private func startSession(generation startGeneration: Int, settings: RecordingSettings) async {
         var newStatus = RecordingStatus()
         var consumers = [any SegmentConsumer]()
 
+        // The slow part first (probing FFmpeg), so nothing is opened for a stream that ends meanwhile.
+        var ffmpegLaunch: (executable: URL, target: StreamTarget)?
+        if settings.streamWithFFmpeg {
+            switch await prepareFFmpeg() {
+            case .success(let launch): ffmpegLaunch = launch
+            case .failure(let reason): newStatus.ffmpeg = .unavailable(reason.message)
+            }
+        }
+        guard isStarting(startGeneration) else { return }
+
         if settings.saveToFile {
-            let url = Self.recordingsDirectory.appendingPathComponent(Self.fileName(for: Date()))
+            let url = Self.newRecordingURL()
             do {
                 consumers.append(try FileSegmentWriter(fileURL: url) { [weak self] error in
                     self?.reportFileError(error)
@@ -198,8 +217,8 @@ final class RecordingController: Sendable {
         var hlsServer: HLSServer?
         var hlsDirectory: URL?
         if settings.serveHLS {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hls", isDirectory: true)
-            try? FileManager.default.removeItem(at: directory)
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("hls-\(UUID().uuidString)", isDirectory: true)
             do {
                 let writer = try HLSPlaylistWriter(directory: directory)
                 let server = HLSServer(directory: directory)
@@ -209,12 +228,13 @@ final class RecordingController: Sendable {
                 hlsDirectory = directory
                 newStatus.isServingHLS = true
             } catch {
+                try? FileManager.default.removeItem(at: directory)
                 newStatus.error = "Can't serve HLS on port \(HLSServer.defaultPort): \(error.localizedDescription)"
             }
         }
 
-        if settings.streamWithFFmpeg {
-            let (forwarder, ffmpegStatus) = await makeForwarder()
+        if let ffmpegLaunch {
+            let (forwarder, ffmpegStatus) = launchForwarder(ffmpegLaunch.executable, target: ffmpegLaunch.target)
             if let forwarder {
                 consumers.append(forwarder)
             }
@@ -229,38 +249,65 @@ final class RecordingController: Sendable {
             phase = hasConsumers ? .active(session) : .unavailable
             return true
         }
+        if isCurrent {
+            publish(newStatus)
+        }
         guard isCurrent, hasConsumers else {
-            // The stream ended while starting, or nothing could start: undo.
-            hlsServer?.stop()
-            if let hlsDirectory { try? FileManager.default.removeItem(at: hlsDirectory) }
-            await session.encoder.finish()
+            // The stream ended while starting (undo quietly: the status belongs to whatever came next), or nothing
+            // could start.
+            await Self.close(session)
             if !isCurrent, let emptyFile = newStatus.fileURL {
                 try? FileManager.default.removeItem(at: emptyFile)
             }
-            publish(isCurrent ? newStatus : RecordingStatus())
             return
         }
-        publish(newStatus)
     }
 
-    private func makeForwarder() async -> (FFmpegForwarder?, RecordingStatus.FFmpegStatus) {
+    private func isStarting(_ startGeneration: Int) -> Bool {
+        phase.withLock { phase in
+            if case .starting(let current) = phase { return current == startGeneration }
+            return false
+        }
+    }
+
+    private static func close(_ session: Session) async {
+        await session.encoder.finish()
+        session.hlsServer?.stop()
+        if let directory = session.hlsDirectory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    private struct FFmpegUnavailable: Error {
+        let message: String
+    }
+
+    /// Checks FFmpeg and the URL for a session.
+    private func prepareFFmpeg() async -> Result<(executable: URL, target: StreamTarget), FFmpegUnavailable> {
         let (executable, target) = ffmpegSetup.withLock { ($0.executable, $0.target) }
         guard let executable else {
-            return (nil, .unavailable("Choose the FFmpeg program first"))
+            return .failure(FFmpegUnavailable(message: "Choose FFmpeg in Cam2Mac (not chosen yet, or it moved)"))
         }
         guard let target else {
-            return (nil, .unavailable("Enter an rtmp, rtmps, rtp, srt or udp URL"))
+            return .failure(FFmpegUnavailable(message: "Enter an rtmp, rtmps, rtp, srt or udp URL"))
         }
+        // The probe is cached per run: catch a binary removed or replaced since (e.g. by `brew upgrade`).
+        let isThere = FileManager.default.isExecutableFile(atPath: executable.path)
         let capabilities: FFmpegCapabilities
-        do {
-            capabilities = try await probeFFmpeg(executable)
+        do throws(FFmpegProbeError) {
+            capabilities = try await probeFFmpeg(executable, refresh: !isThere)
         } catch {
-            return (nil, .unavailable(Self.describe(error)))
+            return .failure(FFmpegUnavailable(message: Self.describe(error)))
         }
         let missing = capabilities.missing(for: target)
         guard missing.isEmpty else {
-            return (nil, .unavailable("This FFmpeg lacks \(missing.joined(separator: ", "))"))
+            return .failure(FFmpegUnavailable(message: "This FFmpeg lacks \(missing.joined(separator: ", "))"))
         }
+        return .success((executable, target))
+    }
+
+    private func launchForwarder(_ executable: URL, target: StreamTarget)
+        -> (FFmpegForwarder?, RecordingStatus.FFmpegStatus) {
         do {
             let forwarder = try FFmpegForwarder(executableURL: executable, target: target) { [weak self] exit in
                 guard !exit.wasRequested else { return }
@@ -270,7 +317,8 @@ final class RecordingController: Sendable {
             }
             return (forwarder, .streaming(target.redacted))
         } catch {
-            return (nil, .unavailable("Can't start FFmpeg: \(error.localizedDescription)"))
+            probes.withLock { _ = $0.removeValue(forKey: executable) }
+            return (nil, .unavailable(Self.describe(.notFound)))
         }
     }
 
@@ -292,10 +340,18 @@ final class RecordingController: Sendable {
         }
     }
 
-    private static func fileName(for date: Date) -> String {
+    /// `Cam2Mac-<date>.mp4` in the recordings folder, numbered when a recording already has that name.
+    private static func newRecordingURL() -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        return "Cam2Mac-\(formatter.string(from: date)).mp4"
+        let base = "Cam2Mac-\(formatter.string(from: Date()))"
+        var url = recordingsDirectory.appendingPathComponent("\(base).mp4")
+        var number = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = recordingsDirectory.appendingPathComponent("\(base)-\(number).mp4")
+            number += 1
+        }
+        return url
     }
 }

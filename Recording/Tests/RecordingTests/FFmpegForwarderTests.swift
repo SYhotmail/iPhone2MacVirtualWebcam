@@ -34,6 +34,25 @@ struct FFmpegForwarderTests {
         #expect(!exit.lastErrorLines.joined().contains("SECRET"))
     }
 
+    /// A destination that stops accepting data (FFmpeg alive but not reading) must not hang `finish`.
+    @Test(.timeLimit(.minutes(1)))
+    func stalledFFmpegIsStoppedAndFinishReturns() async throws {
+        let stalled = try FFmpegTestSupport.script("exec sleep 600", name: "stalled-ffmpeg")
+        let target = try #require(StreamTarget("rtmp://example.com/live/secret"))
+        let exits = ExitBox()
+        let forwarder = try FFmpegForwarder(executableURL: stalled, target: target, stallTimeout: .seconds(1)) {
+            exits.set($0)
+        }
+        let chunk = MediaSegment(kind: .media, data: Data(repeating: 0, count: 256 * 1024), duration: 1)
+        for _ in 0..<4 {
+            await forwarder.receive(chunk)
+        }
+        await forwarder.finish()
+        let exit = try #require(exits.value)
+        #expect(!exit.wasRequested)
+        #expect(exit.lastErrorLines.last == FFmpegForwarder.stallMessage)
+    }
+
     private func forward(_ executable: URL, scheme: String) async throws -> [Data] {
         let collector = try UDPCollector()
         defer { collector.close() }

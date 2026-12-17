@@ -46,17 +46,17 @@ public final class SegmentEncoder: Sendable {
     /// caller may hand the same frame to other readers (the virtual camera).
     public func appendVideo(_ sampleBuffer: CMSampleBuffer) {
         // A ready CMSampleBuffer is immutable and CoreMedia allows reading it from any thread.
-        let didStart = state.withLockUnchecked { state in
-            state.appendVideo(sampleBuffer, delegate: segments)
-        }
-        if didStart {
-            let loop = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(10))
-                    self?.writeAudio()
+        state.withLockUnchecked { state in
+            // Started and stored under one lock, so `finish` always finds the loop to cancel.
+            if state.appendVideo(sampleBuffer, delegate: segments) {
+                state.audioLoop = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(10))
+                        guard let self else { return }
+                        self.writeAudio()
+                    }
                 }
             }
-            state.withLockUnchecked { $0.audioLoop = loop }
         }
     }
 
