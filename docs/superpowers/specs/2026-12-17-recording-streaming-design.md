@@ -6,8 +6,12 @@ Let the Mac app (Cam2Mac) save and stream what the phone sends, chosen with chec
 
 - **Save to file** — native (AVFoundation): the video **with the background effect**, plus the phone's audio.
 - **Local network stream (HLS)** — native: the Mac serves `http://<mac>.local:8080/live.m3u8` to the LAN.
-- **Stream with FFmpeg** — through an `ffmpeg` the user installed (e.g. `brew install ffmpeg`), to any URL
-  FFmpeg can push to: RTMP/RTMPS (YouTube, Twitch), RTP, SRT, UDP.
+- **Stream with FFmpeg** — to any URL FFmpeg can push to: RTMP/RTMPS (YouTube, Twitch), RTP, SRT, UDP. FFmpeg
+  runs one of two ways, the user's choice:
+  - **Installed FFmpeg:** a binary the user installed (e.g. `brew install ffmpeg`).
+  - **Docker:** an FFmpeg image run through Docker Desktop (default `jrottenberg/ffmpeg:9.1-alpine`, arm64 +
+    amd64, 141 MB unpacked). Works because FFmpeg only copies already-encoded segments (`-c copy`), so the Linux
+    build needs no Apple encoder.
 
 Any combination can be on. The app ships no FFmpeg code.
 
@@ -27,7 +31,7 @@ Any combination can be on. The app ships no FFmpeg code.
 
 ## Anti-goals
 
-- A missing/broken `ffmpeg` or a failing destination must never affect the virtual camera, the virtual
+- A missing/broken `ffmpeg`, Docker Desktop not running, or a failing destination must never affect the virtual camera, the virtual
   microphone, the file or HLS.
 - The FFmpeg URL often contains a stream key: keep it in the Keychain, never in `UserDefaults`, never logged.
 - Never block WebRTC's decode/audio threads or the effect pipeline.
@@ -40,7 +44,15 @@ Any combination can be on. The app ships no FFmpeg code.
 - The Mac app is sandboxed (macOS 26). Native outputs need only the Movies-folder entitlement. Running the
   user's `ffmpeg` from the sandbox (user picks the binary; app keeps a security-scoped bookmark) is
   **unverified** — a spike proves it before any FFmpeg code; if it fails, stop and ask the user whether to turn
-  the sandbox off.
+  the sandbox off. The Docker way is even less likely to work sandboxed: the `docker` CLI talks to
+  `~/.docker/run/docker.sock`, outside the app's container. The same spike checks it.
+- Docker: Docker Desktop must be running (start takes seconds); the first run downloads the image; inside the
+  container `127.0.0.1` is the container, so destinations on the Mac itself need `host.docker.internal`.
+  Docker Desktop licensing (free for personal use and small companies) is the user's concern.
+- Verified on 2026-12-17 on this Mac (Docker 28.5.1, arm64): a fragmented MP4 piped into
+  `docker run --rm -i jrottenberg/ffmpeg:9.1-alpine -f mp4 -i pipe:0 -map 0 -c copy` reached the host as
+  MPEG-TS over UDP (`0x47` sync bytes) and over RTP (`0x80`, payload type 33). Not yet verified from the
+  sandboxed app.
 - Stream latency is about 1–2 s (1 s segments) — accepted by the user.
 
 ## Approaches considered
@@ -59,6 +71,8 @@ Any combination can be on. The app ships no FFmpeg code.
 - FFmpeg container chosen from the URL scheme: `rtmp`/`rtmps` → `flv`; `rtp` → `rtp_mpegts` (audio and video on
   one port); `srt`/`udp` → `mpegts`. Other schemes are rejected in the UI.
 - FFmpeg command: `ffmpeg -hide_banner -loglevel warning -f mp4 -i pipe:0 -map 0 -c copy -f <format> <url>`.
+  With Docker the same arguments follow `docker run --rm -i --name cam2mac-ffmpeg <image>` (the image's entrypoint
+  is `ffmpeg`); before each run the app removes a leftover `cam2mac-ffmpeg` container (`docker rm -f`).
 - Audio: a pump writes continuous 48 kHz audio on a 10 ms timer, using the phone's samples when queued and
   silence otherwise; its timestamps continue from the first video frame.
 - Testable logic lives in a new local Swift package `Recording` (macOS), like `Media` and `Transport`.

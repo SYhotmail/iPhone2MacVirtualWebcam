@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Checkboxes in Cam2Mac to save the phone's stream (with effects, with audio) to an MP4, serve it as local HLS, and push it through an installed `ffmpeg` to RTMP/RTMPS/RTP/SRT/UDP — all from one native encode.
+**Goal:** Checkboxes in Cam2Mac to save the phone's stream (with effects, with audio) to an MP4, serve it as local HLS, and push it through FFmpeg (installed binary or Docker image) to RTMP/RTMPS/RTP/SRT/UDP — all from one native encode.
 
-**Architecture:** A new local Swift package `Recording` holds a `SegmentEncoder` (`AVAssetWriter` in fragmented-MP4/HLS mode, 1 s segments) fed with the effect-processed BGRA frames and silence-padded phone audio. Its init + media segments go to up to three `SegmentConsumer`s: `FileSegmentWriter`, `HLSPlaylistWriter` (+ `HLSServer`), `FFmpegForwarder` (`ffmpeg -f mp4 -i pipe:0 -c copy`). The Mac app's `RecordingController` owns one session per phone stream; `ServerManager` feeds it; `ConnectView` gets a settings section.
+**Architecture:** A new local Swift package `Recording` holds a `SegmentEncoder` (`AVAssetWriter` in fragmented-MP4/HLS mode, 1 s segments) fed with the effect-processed BGRA frames and silence-padded phone audio. Its init + media segments go to up to three `SegmentConsumer`s: `FileSegmentWriter`, `HLSPlaylistWriter` (+ `HLSServer`), `FFmpegForwarder` (`ffmpeg -f mp4 -i pipe:0 -c copy`, run directly or via `docker run -i`). The Mac app's `RecordingController` owns one session per phone stream; `ServerManager` feeds it; `ConnectView` gets a settings section.
 
 **Tech Stack:** Swift 6, Swift Testing, AVFoundation (`AVAssetWriter`, `AVAssetWriterDelegate`), CoreMedia, Network.framework, Foundation `Process`, Security (Keychain), SwiftUI.
 
@@ -18,6 +18,7 @@
 - FFmpeg formats by scheme: `rtmp`/`rtmps` → `flv`; `rtp` → `rtp_mpegts`; `srt`/`udp` → `mpegts`; anything else is invalid.
 - FFmpeg URL only in the Keychain (it may contain a stream key); never in `UserDefaults`, never logged unredacted.
 - No output may block WebRTC threads or the effect pipeline; a failing output never stops the others or the virtual camera/microphone.
+- FFmpeg runs as the user's installed binary or via Docker: `docker run --rm -i --name cam2mac-ffmpeg <image> <ffmpeg arguments>`, default image `jrottenberg/ffmpeg:9.1-alpine`. Destinations on the Mac itself need `host.docker.internal` under Docker (say so in the UI hint).
 - Mac app stays sandboxed unless Task 7 fails — then stop and ask the user.
 - `Recording` package: `swift-tools-version: 6.0`, `.macOS(.v15)`, no dependencies, Swift Testing.
 
@@ -25,7 +26,7 @@
 
 1. Phone without microphone permission (no audio at all) → file and streams still have a continuous silent AAC track. *(Task 3 `encodesSilenceWhenNoAudio`.)*
 2. Phone vanishes mid-stream or the app quits → the MP4 written so far plays. *(Task 4 `truncatedFileStillPlays`; Task 6 calls `finish` on `stop()`.)*
-3. `ffmpeg` missing, renamed, or replaced by `brew upgrade` → FFmpeg status says "choose it again"; file and HLS keep working. *(Task 8 `probeOfMissingExecutableThrowsNotFound`; Task 9 manual check.)*
+3. `ffmpeg` missing/renamed/replaced by `brew upgrade`, or Docker Desktop not running / image not pulled → FFmpeg status says what to fix ("choose it again", "start Docker Desktop"); file and HLS keep working. *(Task 8 `probeOfMissingExecutableThrowsNotFound`, `dockerNotRunningIsReported`; Task 9 manual check.)*
 4. Destination unreachable or `ffmpeg` exits early → forwarder stops writing (no `SIGPIPE` crash), status shows the last `ffmpeg` error with the key redacted. *(Task 8 `deadFFmpegDoesNotCrashAndReportsError`.)*
 5. Consumer slower than segments (disk or pipe stalls) → the encoder never waits; the slow consumer's writes queue on its own queue. *(Task 4 `slowConsumerDoesNotBlockEncoder`.)*
 
@@ -149,10 +150,10 @@ Recording & Streaming
 
 **Files:** Modify `FrontCameraContinuation/TCPServer/TCPServer.entitlements` (keep: `com.apple.security.files.bookmarks.app-scope` = true); temporary debug button in `ConnectView.swift` + code in `ConnectViewModel.swift` (revert).
 
-- [ ] **Step 1:** If `which ffmpeg` finds nothing, ask the user to run `brew install ffmpeg` (don't install it yourself).
-- [ ] **Step 2:** Temporary button: `NSOpenPanel` at `/opt/homebrew/bin` → save an app-scoped security bookmark → resolve → `startAccessingSecurityScopedResource()` → run with `Process`: (a) `ffmpeg -hide_banner -version`; (b) pipe the MP4 written by Task 6's check into `ffmpeg -hide_banner -f mp4 -i pipe:0 -map 0 -c copy -f rtp_mpegts rtp://127.0.0.1:5004` while `ffplay rtp://127.0.0.1:5004` or VLC listens. Log exit status and stderr.
-- [ ] **Step 3:** Build, ask the user to run the app and press the button (or launch it yourself if possible); read the log. Expected: both exit 0 and the RTP stream plays.
-- [ ] **Step 4:** If a sandbox denial shows (`Operation not permitted`, `dyld: Library not loaded`, `deny(1)` in Console) — **stop, report the log to the user and ask whether to turn the app sandbox off.** Don't continue without an answer.
+- [ ] **Step 1:** If `which ffmpeg` finds nothing, ask the user to run `brew install ffmpeg` (don't install it yourself). Docker Desktop and `jrottenberg/ffmpeg:9.1-alpine` are already on this Mac (pulled 2026-12-17).
+- [ ] **Step 2:** Temporary button: `NSOpenPanel` at `/opt/homebrew/bin` → save an app-scoped security bookmark → resolve → `startAccessingSecurityScopedResource()` → run with `Process`: (a) `ffmpeg -hide_banner -version`; (b) pipe the MP4 written by Task 6's check into `ffmpeg -hide_banner -f mp4 -i pipe:0 -map 0 -c copy -f rtp_mpegts rtp://127.0.0.1:5004` while `ffplay rtp://127.0.0.1:5004` or VLC listens. Then repeat (a) and (b) as `docker run --rm -i jrottenberg/ffmpeg:9.1-alpine …` with `/usr/local/bin/docker` chosen the same way and `rtp://host.docker.internal:5004`. Log exit status and stderr of all four.
+- [ ] **Step 3:** Build, ask the user to run the app and press the button (or launch it yourself if possible); read the log. Expected: all exit 0 and the RTP stream plays both times.
+- [ ] **Step 4:** If a sandbox denial shows for either way (for Docker, typically `Cannot connect to the Docker daemon` or `permission denied` on `docker.sock`) (`Operation not permitted`, `dyld: Library not loaded`, `deny(1)` in Console) — **stop, report the log to the user and ask whether to turn the app sandbox off.** Don't continue without an answer.
 - [ ] **Step 5:** Revert the temporary code, keep the entitlement, add the finding to the spec's Constraints, commit both by path: `"Allow app-scoped bookmarks for the FFmpeg binary"`.
 
 ---
@@ -165,17 +166,18 @@ Recording & Streaming
 - Consumes: `StreamTarget`, `SegmentConsumer`, `MediaSegment`, `SegmentEncoder`, `TestMedia`.
 - Produces:
   - `public struct FFmpegCapabilities: Equatable, Sendable { public let version: String; public let demuxers: Set<String>; public let muxers: Set<String>; public let protocols: Set<String>; public func missing(for target: StreamTarget) -> [String] }` — needs demuxer `mov,mp4,m4a,3gp,3g2,mj2` (match the `mov` entry), muxer `target.format`, protocols `pipe` and `target.url.scheme`.
-  - `public enum FFmpegProbe { public static func parse(version: String, demuxers: String, muxers: String, protocols: String) -> FFmpegCapabilities; public static func probe(executableURL: URL) async throws(FFmpegProbeError) -> FFmpegCapabilities }` — runs `-hide_banner -version`, `-demuxers`, `-muxers`, `-protocols`.
-  - `public enum FFmpegProbeError: Error, Equatable { case notFound; case notRunnable(String) }`
-  - `public final class FFmpegForwarder: SegmentConsumer { public init(executableURL: URL, target: StreamTarget, onExit: @escaping @Sendable (FFmpegExit) -> Void) throws }` — launches `ffmpeg -hide_banner -loglevel warning -f mp4 -i pipe:0 -map 0 -c copy -f <format> <url>`; writes segments to stdin on its own queue; stops writing after a write error; `finish` closes stdin, waits ≤ 5 s, then terminates.
+  - `public enum FFmpegRunner: Codable, Equatable, Sendable { case executable(URL); case docker(dockerURL: URL, image: String); public static let defaultDockerImage = "jrottenberg/ffmpeg:9.1-alpine"; public func launch(_ ffmpegArguments: [String], interactive: Bool) -> (executableURL: URL, arguments: [String]) }` — `.executable` → the binary with the arguments; `.docker` → `docker run --rm [-i] [--name cam2mac-ffmpeg] <image> <arguments>` (`-i` and `--name` only when `interactive`, i.e. for the forwarder, not for probes); `public func removeLeftoverContainer() async` runs `docker rm -f cam2mac-ffmpeg` for `.docker`, nothing otherwise.
+  - `public enum FFmpegProbe { public static func parse(version: String, demuxers: String, muxers: String, protocols: String) -> FFmpegCapabilities; public static func probe(_ runner: FFmpegRunner) async throws(FFmpegProbeError) -> FFmpegCapabilities }` — runs `-hide_banner -version`, `-demuxers`, `-muxers`, `-protocols` through `runner.launch(_, interactive: false)`.
+  - `public enum FFmpegProbeError: Error, Equatable { case notFound; case dockerNotRunning; case imageUnavailable(String); case notRunnable(String) }` — Docker's `Cannot connect to the Docker daemon` → `.dockerNotRunning`; `Unable to find image`/`pull access denied` → `.imageUnavailable`. The first probe may pull the image (allow 2 minutes).
+  - `public final class FFmpegForwarder: SegmentConsumer { public init(runner: FFmpegRunner, target: StreamTarget, onExit: @escaping @Sendable (FFmpegExit) -> Void) async throws }` — calls `removeLeftoverContainer()`, then launches `-hide_banner -loglevel warning -f mp4 -i pipe:0 -map 0 -c copy -f <format> <url>` via `runner.launch(_, interactive: true)`; no `-re` (the input is live); writes segments to stdin on its own queue; stops writing after a write error; `finish` closes stdin, waits ≤ 5 s, then terminates (and for Docker runs `removeLeftoverContainer()`).
   - `public struct FFmpegExit: Equatable, Sendable { public let status: Int32; public let lastErrorLines: [String] /* ≤ 20, URL redacted */; public let wasRequested: Bool }`
-- `FFmpegTestSupport.executable: URL?` — first existing of `/opt/homebrew/bin/ffmpeg`, `/usr/local/bin/ffmpeg`; tests needing it use `.enabled(if: FFmpegTestSupport.executable != nil)`.
+- `FFmpegTestSupport.runners: [FFmpegRunner]` — `.executable` for the first existing of `/opt/homebrew/bin/ffmpeg`, `/usr/local/bin/ffmpeg`, plus `.docker(/usr/local/bin/docker, defaultDockerImage)` when `docker info` succeeds. FFmpeg tests are parameterized over `runners` (`@Test(arguments:)`) and skipped when it is empty. Under Docker, UDP/RTP test destinations use `host.docker.internal`.
 - Ignore `SIGPIPE` process-wide once (`signal(SIGPIPE, SIG_IGN)`) so a dead `ffmpeg` can't kill the app.
 
-- [ ] **Step 1: Failing tests:** `parseFindsEverything` / `parseReportsMissingRTPMuxer` (fixture strings in the real `ffmpeg -muxers` line format, e.g. ` E  rtp_mpegts      RTP/mpegts output format`); `probeOfMissingExecutableThrowsNotFound`; `probeOfNonFFmpegThrowsNotRunnable` (temp script `exit 3`); with ffmpeg: `forwardsMPEGTSOverUDP` (encoder 3 s → forwarder to `udp://127.0.0.1:<port>`; an `NWListener` UDP receives datagrams starting with `0x47`), `forwardsRTP` (`rtp://127.0.0.1:<port>` → datagrams with first byte `0x80` and payload type 33), `deadFFmpegDoesNotCrashAndReportsError` (target `rtmp://127.0.0.1:1/live/SECRET` → `onExit` with `status != 0`, `lastErrorLines` non-empty and free of `SECRET`; later `receive` calls don't crash).
-- [ ] **Step 2:** Run → FAIL. If `ffmpeg` isn't installed the ffmpeg tests are skipped — report them as skipped, not passed.
+- [ ] **Step 1: Failing tests:** `parseFindsEverything` / `parseReportsMissingRTPMuxer` (fixture strings in the real `ffmpeg -muxers` line format, e.g. `  E  rtp_mpegts`, and `-demuxers` ` D   mov,mp4,m4a,3gp,3g2,mj2`); `dockerLaunchArguments` (`.docker(/d, "img").launch(["-version"], interactive: true)` → `/d` with `["run","--rm","-i","--name","cam2mac-ffmpeg","img","-version"]`; non-interactive → `["run","--rm","img","-version"]`); `probeOfMissingExecutableThrowsNotFound`; `probeOfNonFFmpegThrowsNotRunnable` (temp script `exit 3`); `dockerNotRunningIsReported` (temp script standing in for `docker` that prints `Cannot connect to the Docker daemon at unix:///x/docker.sock` to stderr and exits 1 → `.dockerNotRunning`); for each runner: `forwardsMPEGTSOverUDP` (encoder 3 s → forwarder to `udp://127.0.0.1:<port>`; an `NWListener` UDP receives datagrams starting with `0x47`), `forwardsRTP` (`rtp://127.0.0.1:<port>` → datagrams with first byte `0x80` and payload type 33), `deadFFmpegDoesNotCrashAndReportsError` (target `rtmp://127.0.0.1:1/live/SECRET` → `onExit` with `status != 0`, `lastErrorLines` non-empty and free of `SECRET`; later `receive` calls don't crash).
+- [ ] **Step 2:** Run → FAIL. Report which runners the FFmpeg tests ran with; with no runner they are skipped — report them as skipped, not passed.
 - [ ] **Step 3:** Implement. **Step 4:** Run → PASS.
-- [ ] **Step 5:** Commit `"Forward encoded segments through an installed FFmpeg"`.
+- [ ] **Step 5:** Commit `"Forward encoded segments through FFmpeg, installed or in Docker"`.
 
 ---
 
@@ -188,29 +190,30 @@ Recording & Streaming
 **Interfaces:**
 - Consumes: Tasks 1, 6, 8.
 - Produces:
-  - `enum FFmpegLocationStore { static func save(_ url: URL) throws; static func resolve() -> URL? }` — app-scoped bookmark in `UserDefaults` key `macFFmpegBookmark`; `resolve` starts security-scoped access and refreshes stale bookmarks.
+  - `enum FFmpegLocationStore { static func save(_ url: URL, key: String) throws; static func resolve(key: String) -> URL? }` — app-scoped bookmarks in `UserDefaults` keys `macFFmpegBookmark` (the ffmpeg binary) and `macDockerBookmark` (the `docker` CLI, default suggestion `/usr/local/bin/docker`); `resolve` starts security-scoped access and refreshes stale bookmarks. The runner kind and Docker image are stored in `RecordingSettings` (add `ffmpegRunnerKind: .installed | .docker`, `dockerImage: String` defaulting to `FFmpegRunner.defaultDockerImage`).
   - `enum StreamURLStore { static func load() -> String?; static func save(_ url: String?) }` — Keychain generic password, service `by.sy.TCPServer.ffmpeg-url`.
-  - View model: `streamWithFFmpeg`, `ffmpegDescription` (version or "Not chosen"), `ffmpegMissing: [String]`, `streamURL` (validated with `StreamTarget`), `chooseFFmpeg()`.
+  - View model: `streamWithFFmpeg`, `ffmpegRunnerKind`, `dockerImage`, `ffmpegDescription` (version, "Not chosen", or the probe error such as "Docker Desktop isn't running"), `ffmpegMissing: [String]`, `streamURL` (validated with `StreamTarget`), `chooseFFmpeg()`, `chooseDocker()`, `checkFFmpeg()` (re-probe, e.g. after starting Docker).
 - Behaviour: on session start with `streamWithFFmpeg`, resolve + probe (cached per app run and per binary); missing features or invalid URL → `.unavailable(...)`, other outputs continue; else add an `FFmpegForwarder` consumer; `onExit` while not requested → `.failed(lastErrorLines.last)`.
 - UI row added to the section:
 
 ```
  [x] Stream with FFmpeg
-       FFmpeg: ffmpeg version 7.1.1                 [Choose…]
+       Run with: (•) Installed FFmpeg  [Choose…]   ( ) Docker  image [jrottenberg/ffmpeg:9.1-alpine]
+       FFmpeg: ffmpeg version 9.1                    [Check again]
        URL: [rtmp://a.rtmp.youtube.com/live2/••••]  rtmp · rtmps · rtp · srt · udp
  ● Recording — … · HLS on · FFmpeg → rtmp://a.rtmp.youtube.com/live2/****
 ```
-The FFmpeg checkbox is disabled until a usable `ffmpeg` is chosen; the URL field is a `SecureField`-style field with a reveal toggle.
+The FFmpeg checkbox is disabled until the chosen runner probes usable; under Docker the URL hint adds "use host.docker.internal for this Mac"; the URL field is a `SecureField`-style field with a reveal toggle.
 
 - [ ] **Step 1:** Implement the stores, controller changes and UI.
 - [ ] **Step 2:** Build → `BUILD SUCCEEDED`; `cd Recording && swift test` → PASS.
-- [ ] **Step 3: Manual check with the user:** RTP to `rtp://<other device>:5004` plays in VLC; RTMP with a wrong key → status shows the error, the file still records; rename the ffmpeg binary → "choose it again", camera, file and HLS keep working.
-- [ ] **Step 4:** Commit `"Stream through an installed FFmpeg from Cam2Mac"`.
+- [ ] **Step 3: Manual check with the user:** with each runner, RTP to `rtp://<other device>:5004` plays in VLC; quit Docker Desktop → status "Docker Desktop isn't running", file and HLS keep recording; RTMP with a wrong key → status shows the error, the file still records; rename the ffmpeg binary → "choose it again", camera, file and HLS keep working.
+- [ ] **Step 4:** Commit `"Stream through FFmpeg, installed or in Docker, from Cam2Mac"`.
 
 ---
 
 ### Task 10: Docs
 
-**Files:** Modify `AGENTS.md` (Main pieces: `Recording`; a short "Recording" section: encode once with `AVAssetWriter` fMP4 segments, consumers, effect frames as source, silence-padded audio, FFmpeg `-c copy` by scheme, bookmark + Keychain, `cd Recording && swift test` with ffmpeg tests skipped when it isn't installed), `README.md` (user-facing: the three checkboxes, where files go, the HLS URL, installing FFmpeg and supported URL schemes).
+**Files:** Modify `AGENTS.md` (Main pieces: `Recording`; a short "Recording" section: encode once with `AVAssetWriter` fMP4 segments, consumers, effect frames as source, silence-padded audio, FFmpeg `-c copy` by scheme, installed binary or Docker image, bookmarks + Keychain, `cd Recording && swift test` runs FFmpeg tests with every available runner and skips them when none is), `README.md` (user-facing: the three checkboxes, where files go, the HLS URL, installing FFmpeg or using Docker Desktop with the default image, `host.docker.internal`, and supported URL schemes).
 
 - [ ] **Step 1:** Edit both. **Step 2:** Commit `"Document recording and streaming"`.
