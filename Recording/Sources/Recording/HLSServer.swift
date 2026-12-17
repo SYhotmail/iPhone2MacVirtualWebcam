@@ -1,10 +1,10 @@
 import Foundation
 import Network
-import os
+import Synchronization
 
 /// A minimal HTTP/1.1 server for the HLS folder: `GET /<file>` for files directly in `directory`, one response per
 /// connection. Serves the local network only (no TLS, no authentication), like any LAN media server.
-public final class HLSServer: @unchecked Sendable {
+public final class HLSServer: Sendable {
     public static let defaultPort: UInt16 = 8080
     private static let maximumRequestSize = 16 * 1024
     private static let contentTypes = [
@@ -13,54 +13,44 @@ public final class HLSServer: @unchecked Sendable {
         "mp4": "video/mp4",
     ]
 
+    public enum StartError: Error {
+        case invalidPort
+        case failed(NWError)
+    }
+
     public let directory: URL
     public let port: UInt16
     private let queue = DispatchQueue(label: "recording.hls-server")
-    private let listener = OSAllocatedUnfairLock<NWListener?>(initialState: nil)
+    private let listener = Mutex<NWListener?>(nil)
 
     public init(directory: URL, port: UInt16 = HLSServer.defaultPort) {
         self.directory = directory
         self.port = port
     }
 
-    public enum StartError: Error {
-        case invalidPort
-        case failed(NWError)
-        case timedOut
-    }
-
     /// Starts listening; throws when the port can't be used (e.g. it is busy).
-    public func start() throws {
+    public func start() async throws {
         guard let endpointPort = NWEndpoint.Port(rawValue: port) else { throw StartError.invalidPort }
         let listener = try NWListener(using: .tcp, on: endpointPort)
-        let result = OSAllocatedUnfairLock<Result<Void, StartError>?>(initialState: nil)
-        let started = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                result.withLock { $0 = $0 ?? .success(()) }
-                started.signal()
-            case .failed(let error), .waiting(let error):
-                result.withLock { $0 = $0 ?? .failure(.failed(error)) }
-                started.signal()
-            default:
-                break
-            }
-        }
         listener.newConnectionHandler = { [weak self] connection in
             self?.serve(connection)
         }
+        let (states, state) = AsyncStream.makeStream(of: NWListener.State.self)
+        listener.stateUpdateHandler = { state.yield($0) }
         listener.start(queue: queue)
-        _ = started.wait(timeout: .now() + 2)
-        switch result.withLock({ $0 }) {
-        case .success:
-            self.listener.withLock { $0 = listener }
-        case .failure(let error):
-            listener.cancel()
-            throw error
-        case nil:
-            listener.cancel()
-            throw StartError.timedOut
+        for await update in states {
+            switch update {
+            case .ready:
+                listener.stateUpdateHandler = nil
+                self.listener.withLock { $0 = listener }
+                return
+            case .failed(let error), .waiting(let error):
+                listener.stateUpdateHandler = nil
+                listener.cancel()
+                throw StartError.failed(error)
+            default:
+                continue
+            }
         }
     }
 

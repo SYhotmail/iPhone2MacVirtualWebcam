@@ -1,30 +1,34 @@
 import Foundation
+import Synchronization
 @testable import Recording
 
-/// The FFmpeg runners this machine has: an installed binary and/or Docker Desktop with the default image.
+/// FFmpeg executables to test with: an installed binary, and/or Docker Desktop's FFmpeg behind a wrapper script
+/// that takes FFmpeg's arguments (the app itself only runs an installed binary).
 enum FFmpegTestSupport {
-    static let runners: [FFmpegRunner] = {
-        var runners = [FFmpegRunner]()
+    static let dockerImage = "jrottenberg/ffmpeg:9.1-alpine"
+
+    static let executables: [URL] = {
+        var executables = [URL]()
         if let binary = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) {
-            runners.append(.executable(URL(fileURLWithPath: binary)))
+            executables.append(URL(fileURLWithPath: binary))
         }
         let docker = "/usr/local/bin/docker"
-        if FileManager.default.isExecutableFile(atPath: docker), succeeds(docker, ["info"]) {
-            runners.append(.docker(dockerURL: URL(fileURLWithPath: docker), image: FFmpegRunner.defaultDockerImage))
+        if FileManager.default.isExecutableFile(atPath: docker), succeeds(docker, ["info"]),
+           let wrapper = try? script("exec \(docker) run --rm -i \(dockerImage) \"$@\"", name: "docker-ffmpeg") {
+            executables.append(wrapper)
         }
-        return runners
+        return executables
     }()
 
-    /// The address a runner's FFmpeg uses to reach this Mac.
-    static func hostAddress(for runner: FFmpegRunner) -> String {
-        if case .docker = runner { return "host.docker.internal" }
-        return "127.0.0.1"
+    /// The address an executable's FFmpeg uses to reach this Mac (Docker's containers see it elsewhere).
+    static func hostAddress(for executable: URL) -> String {
+        executable.lastPathComponent == "docker-ffmpeg" ? "host.docker.internal" : "127.0.0.1"
     }
 
     /// A temporary executable shell script.
-    static func script(_ body: String) throws -> URL {
-        let url = TestMedia.temporaryURL("fake-tool")
+    static func script(_ body: String, name: String = "fake-tool") throws -> URL {
+        let url = TestMedia.temporaryURL(name)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/sh\n\(body)\n".write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
@@ -44,11 +48,10 @@ enum FFmpegTestSupport {
 }
 
 /// Collects UDP datagrams on a local port (POSIX socket; NWListener would split them per sender).
-final class UDPCollector: @unchecked Sendable {
+final class UDPCollector: Sendable {
     let port: UInt16
     private let socketDescriptor: Int32
-    private let lock = NSLock()
-    private var received = [Data]()
+    private let received = Mutex([Data]())
 
     init() throws {
         let descriptor = socket(AF_INET, SOCK_DGRAM, 0)
@@ -75,9 +78,8 @@ final class UDPCollector: @unchecked Sendable {
             while true {
                 let count = recv(socketDescriptor, &buffer, buffer.count, 0)
                 if count > 0 {
-                    lock.lock()
-                    received.append(Data(buffer[0..<count]))
-                    lock.unlock()
+                    let datagram = Data(buffer[0..<count])
+                    received.withLock { $0.append(datagram) }
                 } else if count < 0, errno != EAGAIN, errno != EWOULDBLOCK {
                     return
                 }
@@ -86,9 +88,7 @@ final class UDPCollector: @unchecked Sendable {
     }
 
     var datagrams: [Data] {
-        lock.lock()
-        defer { lock.unlock() }
-        return received
+        received.withLock { $0 }
     }
 
     func close() {

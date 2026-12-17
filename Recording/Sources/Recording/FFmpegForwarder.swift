@@ -1,5 +1,5 @@
 import Foundation
-import os
+import Synchronization
 
 /// How an FFmpeg forwarder ended.
 public struct FFmpegExit: Equatable, Sendable {
@@ -10,128 +10,137 @@ public struct FFmpegExit: Equatable, Sendable {
     public let wasRequested: Bool
 }
 
-/// Pipes the encoder's fragmented MP4 into FFmpeg, which copies it (`-c copy`, no re-encode) to `target`.
+/// Pipes the encoder's fragmented MP4 into the installed FFmpeg, which copies it (`-c copy`, no re-encode) to
+/// `target`.
 ///
-/// Writes happen on the forwarder's own queue. When FFmpeg exits early (destination unreachable, wrong key) writes
-/// stop, `onExit` reports it once, and the other outputs carry on. `SIGPIPE` is ignored process-wide, so writing to a
-/// dead FFmpeg can't kill the app.
-public final class FFmpegForwarder: SegmentConsumer, @unchecked Sendable {
-    private static let maximumErrorLines = 20
+/// When FFmpeg exits early (destination unreachable, wrong key) writes stop, `onExit` reports it once, and the other
+/// outputs carry on. `SIGPIPE` is ignored process-wide, so writing to a dead FFmpeg can't kill the app. The actor
+/// runs on its own serial queue, so a blocking pipe write never occupies the shared concurrency pool.
+public actor FFmpegForwarder: SegmentConsumer {
     private static let ignoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
 
-    private let runner: FFmpegRunner
-    private let target: StreamTarget
+    private let queue = DispatchSerialQueue(label: "recording.ffmpeg-forwarder")
     private let process = Process()
     private let input = Pipe()
-    private let errorOutput = Pipe()
-    private let queue = DispatchQueue(label: "recording.ffmpeg-forwarder")
-    private let state = OSAllocatedUnfairLock(initialState: State())
-    private let onExit: @Sendable (FFmpegExit) -> Void
-    // Confined to `queue`.
+    private let log: FFmpegLog
     private var isWritable = true
 
-    private struct State {
-        var errorLines = [String]()
-        var partialLine = ""
-        var wasRequested = false
-        var exit: FFmpegExit?
-        var exitWaiters = [CheckedContinuation<Void, Never>]()
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        queue.asUnownedSerialExecutor()
     }
 
     /// Launches FFmpeg. Throws when it can't be launched.
-    public init(runner: FFmpegRunner, target: StreamTarget,
-                onExit: @escaping @Sendable (FFmpegExit) -> Void) async throws {
+    public init(executableURL: URL, target: StreamTarget,
+                onExit: @escaping @Sendable (FFmpegExit) -> Void) throws {
         _ = Self.ignoreSIGPIPE
-        self.runner = runner
-        self.target = target
-        self.onExit = onExit
-        await runner.removeLeftoverContainer()
-
-        let arguments = ["-hide_banner", "-loglevel", "warning", "-f", "mp4", "-i", "pipe:0",
-                         "-map", "0", "-c", "copy", "-f", target.format, target.url.absoluteString]
-        let launch = runner.launch(arguments, interactive: true)
-        process.executableURL = launch.executableURL
-        process.arguments = launch.arguments
+        let log = FFmpegLog(target: target, onExit: onExit)
+        self.log = log
+        process.executableURL = executableURL
+        process.arguments = ["-hide_banner", "-loglevel", "warning", "-f", "mp4", "-i", "pipe:0",
+                             "-map", "0", "-c", "copy", "-f", target.format, target.url.absoluteString]
         process.standardInput = input
         process.standardOutput = FileHandle.nullDevice
+        let errorOutput = Pipe()
         process.standardError = errorOutput
-        errorOutput.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            self?.collectErrors(handle.availableData)
+        let errors = errorOutput.fileHandleForReading
+        errors.readabilityHandler = { handle in
+            log.collect(handle.availableData)
         }
-        process.terminationHandler = { [weak self] process in
-            self?.handleTermination(status: process.terminationStatus)
+        process.terminationHandler = { process in
+            errors.readabilityHandler = nil
+            log.collect(errors.readDataToEndOfFile())
+            log.exited(status: process.terminationStatus)
         }
         try process.run()
     }
 
     public func receive(_ segment: MediaSegment) {
-        queue.async { [self] in
-            guard isWritable else { return }
-            do {
-                try input.fileHandleForWriting.write(contentsOf: segment.data)
-            } catch {
-                isWritable = false
-            }
+        guard isWritable, !log.hasExited else { return }
+        do {
+            try input.fileHandleForWriting.write(contentsOf: segment.data)
+        } catch {
+            isWritable = false
         }
     }
 
     /// Ends the input, waits up to 5 s for FFmpeg to finish, then stops it.
     public func finish() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                state.withLock { $0.wasRequested = $0.exit == nil }
-                isWritable = false
-                try? input.fileHandleForWriting.close()
-                continuation.resume()
-            }
-        }
-        let stopper = Task { [process] in
-            try? await Task.sleep(for: .seconds(5))
+        log.markRequested()
+        isWritable = false
+        try? input.fileHandleForWriting.close()
+        let watchdog = Task { [process] in
+            try await Task.sleep(for: .seconds(5))
             if process.isRunning { process.terminate() }
         }
-        await waitForExit()
-        stopper.cancel()
-        await runner.removeLeftoverContainer()
+        await log.waitForExit()
+        watchdog.cancel()
+    }
+}
+
+/// FFmpeg's error output and exit, collected from its pipe and termination handlers.
+private final class FFmpegLog: Sendable {
+    private static let maximumLines = 20
+
+    private struct State {
+        var lines = [String]()
+        var partialLine = ""
+        var wasRequested = false
+        var exit: FFmpegExit?
+        var waiters = [CheckedContinuation<Void, Never>]()
     }
 
-    private func waitForExit() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let hasExited = state.withLock { state in
-                if state.exit != nil { return true }
-                state.exitWaiters.append(continuation)
-                return false
-            }
-            if hasExited { continuation.resume() }
-        }
+    private let target: StreamTarget
+    private let onExit: @Sendable (FFmpegExit) -> Void
+    private let state = Mutex(State())
+
+    init(target: StreamTarget, onExit: @escaping @Sendable (FFmpegExit) -> Void) {
+        self.target = target
+        self.onExit = onExit
     }
 
-    private func collectErrors(_ data: Data) {
+    var hasExited: Bool {
+        state.withLock { $0.exit != nil }
+    }
+
+    func markRequested() {
+        state.withLock { $0.wasRequested = $0.exit == nil }
+    }
+
+    func collect(_ data: Data) {
         guard !data.isEmpty else { return }
         let text = String(decoding: data, as: UTF8.self)
         state.withLock { state in
             var lines = (state.partialLine + text).components(separatedBy: "\n")
             state.partialLine = lines.removeLast()
-            state.errorLines.append(contentsOf: lines.filter { !$0.isEmpty }.map(target.redact))
-            state.errorLines = Array(state.errorLines.suffix(Self.maximumErrorLines))
+            state.lines.append(contentsOf: lines.filter { !$0.isEmpty }.map(target.redact))
+            state.lines = Array(state.lines.suffix(Self.maximumLines))
         }
     }
 
-    private func handleTermination(status: Int32) {
-        errorOutput.fileHandleForReading.readabilityHandler = nil
-        collectErrors(errorOutput.fileHandleForReading.readDataToEndOfFile())
+    func exited(status: Int32) {
         let (exit, waiters) = state.withLock { state in
             if !state.partialLine.isEmpty {
-                state.errorLines.append(target.redact(state.partialLine))
+                state.lines.append(target.redact(state.partialLine))
                 state.partialLine = ""
             }
-            let exit = FFmpegExit(status: status, lastErrorLines: Array(state.errorLines.suffix(Self.maximumErrorLines)),
+            let exit = FFmpegExit(status: status, lastErrorLines: Array(state.lines.suffix(Self.maximumLines)),
                                   wasRequested: state.wasRequested)
             state.exit = exit
-            defer { state.exitWaiters = [] }
-            return (exit, state.exitWaiters)
+            defer { state.waiters = [] }
+            return (exit, state.waiters)
         }
-        queue.async { [self] in isWritable = false }
         onExit(exit)
         waiters.forEach { $0.resume() }
+    }
+
+    func waitForExit() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let hasExited = state.withLock { state in
+                if state.exit != nil { return true }
+                state.waiters.append(continuation)
+                return false
+            }
+            if hasExited { continuation.resume() }
+        }
     }
 }

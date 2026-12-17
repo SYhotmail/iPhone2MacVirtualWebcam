@@ -2,17 +2,22 @@ import Foundation
 
 /// Writes the segments as a live HLS stream (fragmented MP4) into a folder: `init.mp4`, `segment-<n>.m4s` and
 /// `live.m3u8`, keeping the last `windowSize` segments. `finish` ends the playlist.
-public final class HLSPlaylistWriter: SegmentConsumer, @unchecked Sendable {
+///
+/// Runs on its own serial queue, so blocking file writes never occupy the shared concurrency pool.
+public actor HLSPlaylistWriter: SegmentConsumer {
     public static let playlistName = "live.m3u8"
     static let initName = "init.mp4"
 
-    public let directory: URL
+    public nonisolated let directory: URL
     private let windowSize: Int
-    private let queue = DispatchQueue(label: "recording.hls-writer")
-    // Confined to `queue`.
+    private let queue = DispatchSerialQueue(label: "recording.hls-writer")
     private var window = [(index: Int, duration: Double)]()
     private var nextIndex = 0
     private var targetDuration = 1
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor {
+        queue.asUnownedSerialExecutor()
+    }
 
     public init(directory: URL, windowSize: Int = 6) throws {
         self.directory = directory
@@ -21,36 +26,27 @@ public final class HLSPlaylistWriter: SegmentConsumer, @unchecked Sendable {
     }
 
     public func receive(_ segment: MediaSegment) {
-        queue.async { [self] in
-            switch segment.kind {
-            case .initialization:
-                write(segment.data, to: Self.initName)
-            case .media:
-                let index = nextIndex
-                nextIndex += 1
-                let duration = segment.duration ?? 1
-                write(segment.data, to: Self.segmentName(index))
-                window.append((index, duration))
-                targetDuration = max(targetDuration, Int(duration.rounded(.up)))
-                while window.count > windowSize {
-                    let removed = window.removeFirst()
-                    try? FileManager.default.removeItem(at: directory.appendingPathComponent(Self.segmentName(removed.index)))
-                }
-                writePlaylist(ended: false)
+        switch segment.kind {
+        case .initialization:
+            write(segment.data, to: Self.initName)
+        case .media:
+            let index = nextIndex
+            nextIndex += 1
+            let duration = segment.duration ?? 1
+            write(segment.data, to: Self.segmentName(index))
+            window.append((index, duration))
+            targetDuration = max(targetDuration, Int(duration.rounded(.up)))
+            while window.count > windowSize {
+                let removed = window.removeFirst()
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(Self.segmentName(removed.index)))
             }
+            writePlaylist(ended: false)
         }
     }
 
-    public func finish() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                writePlaylist(ended: true)
-                continuation.resume()
-            }
-        }
+    public func finish() {
+        writePlaylist(ended: true)
     }
-
-    // MARK: - Queue-confined
 
     private static func segmentName(_ index: Int) -> String {
         "segment-\(index).m4s"

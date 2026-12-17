@@ -12,9 +12,9 @@ struct SegmentWriterTests {
     @Test func fileWriterAppendsInOrder() async throws {
         let url = TestMedia.temporaryURL("nested/out.mp4")
         let writer = try FileSegmentWriter(fileURL: url)
-        writer.receive(segment(.initialization, [1, 2]))
-        writer.receive(segment(.media, [3]))
-        writer.receive(segment(.media, [4, 5]))
+        await writer.receive(segment(.initialization, [1, 2]))
+        await writer.receive(segment(.media, [3]))
+        await writer.receive(segment(.media, [4, 5]))
         await writer.finish()
         #expect(try Data(contentsOf: url) == Data([1, 2, 3, 4, 5]))
     }
@@ -36,9 +36,9 @@ struct SegmentWriterTests {
     @Test func playlistSlidesWindow() async throws {
         let directory = TestMedia.temporaryURL("hls")
         let writer = try HLSPlaylistWriter(directory: directory, windowSize: 6)
-        writer.receive(segment(.initialization, [0]))
+        await writer.receive(segment(.initialization, [0]))
         for index in 0..<8 {
-            writer.receive(segment(.media, [UInt8(index)], duration: index == 3 ? 1.2 : 1.0))
+            await writer.receive(segment(.media, [UInt8(index)], duration: index == 3 ? 1.2 : 1.0))
         }
         await writer.finish()
 
@@ -57,8 +57,8 @@ struct SegmentWriterTests {
     @Test func playlistEndsOnFinish() async throws {
         let directory = TestMedia.temporaryURL("hls")
         let writer = try HLSPlaylistWriter(directory: directory)
-        writer.receive(segment(.initialization, [0]))
-        writer.receive(segment(.media, [1]))
+        await writer.receive(segment(.initialization, [0]))
+        await writer.receive(segment(.media, [1]))
         await writer.finish()
         let playlist = try String(contentsOf: directory.appendingPathComponent("live.m3u8"), encoding: .utf8)
         #expect(playlist.hasSuffix("#EXT-X-ENDLIST\n"))
@@ -75,12 +75,12 @@ struct SegmentWriterTests {
         }
         #expect(ContinuousClock.now - start < .milliseconds(3_500))
         await encoder.finish()
-        #expect(collector.isFinished)
+        #expect(await collector.isFinished)
     }
 }
 
 /// A consumer that takes two seconds per segment.
-private final class SlowConsumer: SegmentConsumer {
-    func receive(_ segment: MediaSegment) { Thread.sleep(forTimeInterval: 2) }
-    func finish() async {}
+private actor SlowConsumer: SegmentConsumer {
+    func receive(_ segment: MediaSegment) async { try? await Task.sleep(for: .seconds(2)) }
+    func finish() {}
 }

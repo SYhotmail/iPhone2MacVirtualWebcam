@@ -10,13 +10,13 @@ struct SegmentEncoderTests {
         let consumer = CollectingConsumer()
         try await TestMedia.encode(seconds: 3, withAudio: true, into: SegmentEncoder(consumers: [consumer]))
 
-        let segments = consumer.segments
+        let segments = await consumer.segments
         #expect(segments.first?.kind == .initialization)
         let media = segments.dropFirst()
         #expect(media.count >= 2)
         #expect(media.allSatisfy { $0.kind == .media })
         #expect(media.allSatisfy { ($0.duration ?? 0) > 0 && ($0.duration ?? 9) <= 1.1 })
-        #expect(consumer.isFinished)
+        #expect(await consumer.isFinished)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -24,7 +24,7 @@ struct SegmentEncoderTests {
         let consumer = CollectingConsumer()
         try await TestMedia.encode(seconds: 3, withAudio: true, into: SegmentEncoder(consumers: [consumer]))
         let url = TestMedia.temporaryURL("movie.mp4")
-        try consumer.writeMovie(to: url)
+        try await consumer.writeMovie(to: url)
 
         let asset = AVURLAsset(url: url)
         let video = try await asset.loadTracks(withMediaType: .video)
@@ -46,7 +46,7 @@ struct SegmentEncoderTests {
         let consumer = CollectingConsumer()
         try await TestMedia.encode(seconds: 3, withAudio: false, into: SegmentEncoder(consumers: [consumer]))
         let url = TestMedia.temporaryURL("silent.mp4")
-        try consumer.writeMovie(to: url)
+        try await consumer.writeMovie(to: url)
 
         let asset = AVURLAsset(url: url)
         let audio = try #require(try await asset.loadTracks(withMediaType: .audio).first)
@@ -59,7 +59,7 @@ struct SegmentEncoderTests {
     @Test func finishWithoutFramesFinishesConsumers() async {
         let consumer = CollectingConsumer()
         await SegmentEncoder(consumers: [consumer]).finish()
-        #expect(consumer.segments.isEmpty)
-        #expect(consumer.isFinished)
+        #expect(await consumer.segments.isEmpty)
+        #expect(await consumer.isFinished)
     }
 }

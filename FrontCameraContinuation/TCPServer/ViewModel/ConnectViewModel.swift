@@ -13,6 +13,7 @@ final class ConnectViewModel {
         static let videoEffectOption = "macVideoEffectOption"
         static let backgroundImagePath = "macBackgroundImagePath"
         static let autoStartReceiver = "macAutoStartReceiver"
+        static let recordingSettings = "macRecordingSettings"
     }
 
     let listenPort: UInt16
@@ -74,6 +75,11 @@ final class ConnectViewModel {
     private var animatedHelp = false
 
     @ObservationIgnored
+    private var recordingStatusTask: Task<Void, Never>? {
+        didSet { oldValue?.cancel() }
+    }
+
+    @ObservationIgnored
     private var cancellables = Set<AnyCancellable>()
 
     var autoStartReceiver: Bool {
@@ -87,12 +93,12 @@ final class ConnectViewModel {
 
     /// Save the phone's video (with the effect) and audio to `~/Movies/Cam2Mac`, from the next phone stream.
     var saveToFile: Bool {
-        didSet { manager.recording.settings.saveToFile = saveToFile }
+        didSet { updateRecordingSettings { $0.saveToFile = saveToFile } }
     }
 
     /// Serve the phone's stream to the local network as HLS, from the next phone stream.
     var serveHLS: Bool {
-        didSet { manager.recording.settings.serveHLS = serveHLS }
+        didSet { updateRecordingSettings { $0.serveHLS = serveHLS } }
     }
 
     var hlsURL: String {
@@ -128,7 +134,9 @@ final class ConnectViewModel {
         videoEffectOption = savedOption
         manager.setVideoEffect(savedOption?.effect)
 
-        let recordingSettings = manager.recording.settings
+        let recordingSettings = defaults.data(forKey: Constants.recordingSettings)
+            .flatMap { try? JSONDecoder().decode(RecordingSettings.self, from: $0) } ?? RecordingSettings()
+        manager.recording.settings = recordingSettings
         saveToFile = recordingSettings.saveToFile
         serveHLS = recordingSettings.serveHLS
 
@@ -516,6 +524,13 @@ final class ConnectViewModel {
         }
     }
 
+    private func updateRecordingSettings(_ change: (inout RecordingSettings) -> Void) {
+        var settings = manager.recording.settings
+        change(&settings)
+        manager.recording.settings = settings
+        defaults.set(try? JSONEncoder().encode(settings), forKey: Constants.recordingSettings)
+    }
+
     func copyHLSURL() {
         pasteboard.clearContents()
         pasteboard.setString(hlsURL, forType: .string)
@@ -527,6 +542,12 @@ final class ConnectViewModel {
     }
 
     private func bind() {
+        recordingStatusTask = Task { [weak self, updates = manager.recording.statusUpdates] in
+            for await status in updates {
+                self?.recordingStatus = status
+            }
+        }
+
         manager.listenerStatusPublisher
             .sink { [unowned self] value in
                 self.listenerStatus = value
@@ -546,13 +567,6 @@ final class ConnectViewModel {
                     self.isMicrophoneDriverInstalled = MicrophoneFeed.isDriverInstalled
                 }
                 self.microphoneLevel = level
-            }
-            .store(in: &cancellables)
-
-        manager.recording.statusPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [unowned self] status in
-                self.recordingStatus = status
             }
             .store(in: &cancellables)
 
@@ -599,6 +613,7 @@ final class ConnectViewModel {
     deinit {
         networkAddressTask = nil
         pairingExpiryTask = nil
+        recordingStatusTask = nil
         unbind()
     }
 }

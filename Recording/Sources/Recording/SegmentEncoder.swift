@@ -1,44 +1,62 @@
 @preconcurrency import AVFoundation
 import CoreMedia
+import os
 import UniformTypeIdentifiers
 
 /// Encodes the phone's video and audio once, into fragmented-MP4 segments for every consumer.
 ///
 /// `AVAssetWriter` runs in its HLS segment mode (no output file): H.264 + AAC, a segment about every second, each
-/// starting with a keyframe. The session starts at the first video frame. From then on a 10 ms timer appends audio
-/// from an `AudioPump` (phone samples or silence), timed from the first frame on the host clock, so the audio
-/// track is continuous whether or not the phone sends audio. Frames arriving while the encoder is busy are dropped,
-/// never waited for.
-public final class SegmentEncoder: NSObject, @unchecked Sendable, AVAssetWriterDelegate {
+/// starting with a keyframe. The session starts at the first video frame. From then on a 10 ms loop appends audio
+/// from an `AudioPump` (phone samples or silence), timed from the first frame on the host clock, so the audio track
+/// is continuous whether or not the phone sends audio. Frames arriving while the writer is busy are dropped, never
+/// waited for. Each consumer gets the segments through its own unbounded stream, so a slow one delays only itself.
+///
+/// `appendVideo` is synchronous (it's called from the frame pipeline); the writer's state lives behind a lock, and
+/// appending to a real-time `AVAssetWriterInput` doesn't block. AVFoundation's writer objects and CMSampleBuffer aren't
+/// `Sendable`, so the lock holds them as unchecked state: they're only touched while it's held.
+public final class SegmentEncoder: Sendable {
     public static let videoBitRate = 6_000_000
     public static let audioBitRate = 128_000
     static let segmentInterval = CMTime(value: 1, timescale: 1)
-    private static let audioChunkFrames = 480 // 10 ms
+    static let audioChunkFrames = 480 // 10 ms
 
-    private let consumers: [SegmentConsumer]
     private let pump = AudioPump()
-    private let queue = DispatchQueue(label: "recording.encoder")
-    // Confined to `queue`.
-    private var writer: AVAssetWriter?
-    private var videoInput: AVAssetWriterInput?
-    private var audioInput: AVAssetWriterInput?
-    private var audioTimer: DispatchSourceTimer?
-    private var startTime = CMTime.invalid
-    private var audioFramesWritten: Int64 = 0
-    private var isFinishing = false
+    private let segments: SegmentDelegate
+    private let deliveries: [Task<Void, Never>]
+    private let state = OSAllocatedUnfairLock(uncheckedState: WriterState())
 
-    public init(consumers: [SegmentConsumer]) {
-        self.consumers = consumers
+    public init(consumers: [any SegmentConsumer]) {
+        var continuations = [AsyncStream<MediaSegment>.Continuation]()
+        var deliveries = [Task<Void, Never>]()
+        for consumer in consumers {
+            let (stream, continuation) = AsyncStream.makeStream(of: MediaSegment.self)
+            continuations.append(continuation)
+            deliveries.append(Task {
+                for await segment in stream {
+                    await consumer.receive(segment)
+                }
+                await consumer.finish()
+            })
+        }
+        segments = SegmentDelegate(continuations: continuations)
+        self.deliveries = deliveries
     }
 
-    /// Appends an effect-processed frame (PTS on the host clock). Returns at once.
+    /// Appends an effect-processed frame (PTS on the host clock). Returns at once. The frame is only read, so the
+    /// caller may hand the same frame to other readers (the virtual camera).
     public func appendVideo(_ sampleBuffer: CMSampleBuffer) {
-        let buffer = UncheckedSampleBuffer(value: sampleBuffer)
-        queue.async { [self] in
-            guard !isFinishing else { return }
-            if writer == nil, !start(with: buffer.value) { return }
-            guard let videoInput, videoInput.isReadyForMoreMediaData else { return }
-            videoInput.append(buffer.value)
+        // A ready CMSampleBuffer is immutable and CoreMedia allows reading it from any thread.
+        let didStart = state.withLockUnchecked { state in
+            state.appendVideo(sampleBuffer, delegate: segments)
+        }
+        if didStart {
+            let loop = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                    self?.writeAudio()
+                }
+            }
+            state.withLockUnchecked { $0.audioLoop = loop }
         }
     }
 
@@ -47,45 +65,87 @@ public final class SegmentEncoder: NSObject, @unchecked Sendable, AVAssetWriterD
         pump.enqueue(buffer)
     }
 
-    /// Finishes the last segment and then every consumer.
+    /// Finishes the last segment, then every consumer.
     public func finish() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            queue.async { [self] in
-                isFinishing = true
-                audioTimer?.cancel()
-                audioTimer = nil
-                guard let writer, writer.status == .writing else {
-                    continuation.resume()
-                    return
-                }
-                writeAudio(upTo: CMClockGetTime(CMClockGetHostTimeClock()))
-                videoInput?.markAsFinished()
-                audioInput?.markAsFinished()
-                writer.finishWriting { continuation.resume() }
+            state.withLockUnchecked { state in
+                state.finish(pump: pump) { continuation.resume() }
             }
         }
-        for consumer in consumers {
-            await consumer.finish()
+        segments.finish()
+        for delivery in deliveries {
+            await delivery.value
         }
     }
 
-    // MARK: - Queue-confined
+    private func writeAudio() {
+        state.withLockUnchecked { $0.writeAudio(upTo: CMClockGetTime(CMClockGetHostTimeClock()), pump: pump) }
+    }
+}
 
-    private func start(with firstFrame: CMSampleBuffer) -> Bool {
+/// The writer and its inputs; only touched while `SegmentEncoder`'s lock is held.
+private struct WriterState {
+    var writer: AVAssetWriter?
+    var videoInput: AVAssetWriterInput?
+    var audioInput: AVAssetWriterInput?
+    var audioLoop: Task<Void, Never>?
+    var startTime = CMTime.invalid
+    var audioFramesWritten: Int64 = 0
+    var isFinishing = false
+
+    /// Appends the frame, starting the writer with the first one. Returns whether it started.
+    mutating func appendVideo(_ sampleBuffer: CMSampleBuffer, delegate: SegmentDelegate) -> Bool {
+        guard !isFinishing else { return false }
+        let isFirst = writer == nil
+        if isFirst, !start(with: sampleBuffer, delegate: delegate) { return false }
+        if let videoInput, videoInput.isReadyForMoreMediaData {
+            videoInput.append(sampleBuffer)
+        }
+        return isFirst
+    }
+
+    /// Stops the audio loop and finishes writing; `completion` runs when the last segment is out (at once if the
+    /// writer never started).
+    mutating func finish(pump: AudioPump, completion: @escaping @Sendable () -> Void) {
+        isFinishing = true
+        audioLoop?.cancel()
+        audioLoop = nil
+        guard let writer, writer.status == .writing else { return completion() }
+        writeAudio(upTo: CMClockGetTime(CMClockGetHostTimeClock()), pump: pump)
+        videoInput?.markAsFinished()
+        audioInput?.markAsFinished()
+        writer.finishWriting(completionHandler: completion)
+    }
+
+    /// Appends whole 10 ms chunks until the audio track reaches `hostTime`.
+    mutating func writeAudio(upTo hostTime: CMTime, pump: AudioPump) {
+        guard let audioInput, startTime.isValid else { return }
+        let chunk = Int64(SegmentEncoder.audioChunkFrames)
+        let due = Int64((hostTime - startTime).seconds * AudioPump.sampleRate)
+        while audioFramesWritten + chunk <= due {
+            let pts = startTime + CMTime(value: audioFramesWritten, timescale: CMTimeScale(AudioPump.sampleRate))
+            guard audioInput.isReadyForMoreMediaData,
+                  let buffer = pump.take(frameCount: SegmentEncoder.audioChunkFrames, presentationTime: pts) else { return }
+            audioInput.append(buffer)
+            audioFramesWritten += chunk
+        }
+    }
+
+    private mutating func start(with firstFrame: CMSampleBuffer, delegate: SegmentDelegate) -> Bool {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(firstFrame) else { return false }
         let pts = CMSampleBufferGetPresentationTimeStamp(firstFrame)
         let writer = AVAssetWriter(contentType: .mpeg4Movie)
         writer.outputFileTypeProfile = .mpeg4AppleHLS
-        writer.preferredOutputSegmentInterval = Self.segmentInterval
+        writer.preferredOutputSegmentInterval = SegmentEncoder.segmentInterval
         writer.initialSegmentStartTime = pts
-        writer.delegate = self
+        writer.delegate = delegate
 
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: CVPixelBufferGetWidth(imageBuffer),
             AVVideoHeightKey: CVPixelBufferGetHeight(imageBuffer),
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: Self.videoBitRate,
+                AVVideoAverageBitRateKey: SegmentEncoder.videoBitRate,
                 AVVideoMaxKeyFrameIntervalDurationKey: 1,
                 AVVideoExpectedSourceFrameRateKey: 30,
             ],
@@ -95,7 +155,7 @@ public final class SegmentEncoder: NSObject, @unchecked Sendable, AVAssetWriterD
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: AudioPump.sampleRate,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: Self.audioBitRate,
+            AVEncoderBitRateKey: SegmentEncoder.audioBitRate,
         ])
         audio.expectsMediaDataInRealTime = true
         guard writer.canAdd(video), writer.canAdd(audio) else { return false }
@@ -110,52 +170,34 @@ public final class SegmentEncoder: NSObject, @unchecked Sendable, AVAssetWriterD
         videoInput = video
         audioInput = audio
         startTime = pts
-
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(10))
-        timer.setEventHandler { [weak self] in
-            self?.writeAudio(upTo: CMClockGetTime(CMClockGetHostTimeClock()))
-        }
-        timer.resume()
-        audioTimer = timer
         return true
     }
+}
 
-    /// Appends whole 10 ms chunks until the audio track reaches `hostTime`.
-    private func writeAudio(upTo hostTime: CMTime) {
-        guard let audioInput, startTime.isValid else { return }
-        let chunk = Int64(Self.audioChunkFrames)
-        let due = Int64((hostTime - startTime).seconds * AudioPump.sampleRate)
-        while audioFramesWritten + chunk <= due {
-            let pts = startTime + CMTime(value: audioFramesWritten, timescale: CMTimeScale(AudioPump.sampleRate))
-            guard audioInput.isReadyForMoreMediaData,
-                  let buffer = pump.take(frameCount: Self.audioChunkFrames, presentationTime: pts) else { return }
-            audioInput.append(buffer)
-            audioFramesWritten += chunk
-        }
+/// Hands `AVAssetWriter`'s segments to the consumers' streams (called on the writer's own thread).
+private final class SegmentDelegate: NSObject, AVAssetWriterDelegate, Sendable {
+    private let continuations: [AsyncStream<MediaSegment>.Continuation]
+
+    init(continuations: [AsyncStream<MediaSegment>.Continuation]) {
+        self.continuations = continuations
     }
 
-    // MARK: - AVAssetWriterDelegate
+    func finish() {
+        continuations.forEach { $0.finish() }
+    }
 
-    public func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData segmentData: Data,
-                            segmentType: AVAssetSegmentType, segmentReport: AVAssetSegmentReport?) {
+    func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData segmentData: Data,
+                     segmentType: AVAssetSegmentType, segmentReport: AVAssetSegmentReport?) {
         let segment: MediaSegment
         switch segmentType {
         case .initialization:
             segment = MediaSegment(kind: .initialization, data: segmentData, duration: nil)
         case .separable:
-            let duration = segmentReport?.trackReports.map(\.duration.seconds).max()
-            segment = MediaSegment(kind: .media, data: segmentData, duration: duration)
+            segment = MediaSegment(kind: .media, data: segmentData,
+                                   duration: segmentReport?.trackReports.map(\.duration.seconds).max())
         @unknown default:
             return
         }
-        for consumer in consumers {
-            consumer.receive(segment)
-        }
+        continuations.forEach { $0.yield(segment) }
     }
-}
-
-/// A sample buffer handed to the encoder's queue; it isn't mutated.
-private struct UncheckedSampleBuffer: @unchecked Sendable {
-    let value: CMSampleBuffer
 }

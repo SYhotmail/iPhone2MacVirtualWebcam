@@ -2,7 +2,6 @@
 import CoreMedia
 import CoreVideo
 import Foundation
-import os
 @testable import Recording
 
 /// Synthetic phone media for the encoder tests.
@@ -67,18 +66,16 @@ enum TestMedia {
 }
 
 /// Keeps every segment it receives.
-final class CollectingConsumer: SegmentConsumer {
-    private let state = OSAllocatedUnfairLock(initialState: (segments: [MediaSegment](), finished: false))
-
-    var segments: [MediaSegment] { state.withLock { $0.segments } }
-    var isFinished: Bool { state.withLock { $0.finished } }
+actor CollectingConsumer: SegmentConsumer {
+    private(set) var segments = [MediaSegment]()
+    private(set) var isFinished = false
 
     func receive(_ segment: MediaSegment) {
-        state.withLock { $0.segments.append(segment) }
+        segments.append(segment)
     }
 
-    func finish() async {
-        state.withLock { $0.finished = true }
+    func finish() {
+        isFinished = true
     }
 
     /// Writes the init segment and media segments, in order, to a file.

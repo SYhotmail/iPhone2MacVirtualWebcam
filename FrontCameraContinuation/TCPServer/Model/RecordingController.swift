@@ -4,7 +4,6 @@
 //
 
 @preconcurrency import AVFAudio
-import Combine
 import CoreMedia
 import Foundation
 import Recording
@@ -43,10 +42,10 @@ struct RecordingStatus: Equatable, Sendable {
 /// The first effect-processed frame of a stream starts a session when any output is on: a `SegmentEncoder`
 /// feeding the enabled outputs. Frames arriving while the session starts are dropped. `streamEnded()` finishes
 /// it. Settings changes apply from the next phone stream. Nothing here throws into the receiver: problems become
-/// `RecordingStatus` values.
+/// `RecordingStatus` values, delivered through `statusUpdates`.
 nonisolated
-final class RecordingController: @unchecked Sendable {
-    private enum Phase {
+final class RecordingController: Sendable {
+    private enum Phase: Sendable {
         case idle
         case starting(generation: Int)
         case active(Session)
@@ -54,38 +53,30 @@ final class RecordingController: @unchecked Sendable {
         case unavailable
     }
 
-    private struct Session {
+    private struct Session: Sendable {
         let encoder: SegmentEncoder
         let hlsServer: HLSServer?
         let hlsDirectory: URL?
     }
 
-    private static let settingsKey = "macRecordingSettings"
-
-    private let defaults: UserDefaults
-    private let queue = DispatchQueue(label: "recording.controller")
+    /// The latest status first, then every change. One subscriber (the view model).
+    let statusUpdates: AsyncStream<RecordingStatus>
+    private let statusContinuation: AsyncStream<RecordingStatus>.Continuation
+    private let status = Mutex(RecordingStatus())
     private let phase = Mutex(Phase.idle)
     private let generation = Mutex(0)
-    private let statusSubject = CurrentValueSubject<RecordingStatus, Never>(RecordingStatus())
-    private let settingsLock: Mutex<RecordingSettings>
+    private let currentSettings: Mutex<RecordingSettings>
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        let saved = defaults.data(forKey: Self.settingsKey)
-            .flatMap { try? JSONDecoder().decode(RecordingSettings.self, from: $0) }
-        settingsLock = Mutex(saved ?? RecordingSettings())
+    init(settings: RecordingSettings = RecordingSettings()) {
+        currentSettings = Mutex(settings)
+        (statusUpdates, statusContinuation) = AsyncStream.makeStream(of: RecordingStatus.self,
+                                                                     bufferingPolicy: .bufferingNewest(1))
+        statusContinuation.yield(RecordingStatus())
     }
 
     var settings: RecordingSettings {
-        get { settingsLock.withLock { $0 } }
-        set {
-            settingsLock.withLock { $0 = newValue }
-            defaults.set(try? JSONEncoder().encode(newValue), forKey: Self.settingsKey)
-        }
-    }
-
-    var statusPublisher: AnyPublisher<RecordingStatus, Never> {
-        statusSubject.removeDuplicates().eraseToAnyPublisher()
+        get { currentSettings.withLock { $0 } }
+        set { currentSettings.withLock { $0 = newValue } }
     }
 
     /// Where the HLS stream is served, by this Mac's Bonjour name.
@@ -103,27 +94,31 @@ final class RecordingController: @unchecked Sendable {
 
     /// An effect-processed frame (the one the virtual camera gets).
     func videoFrame(_ sampleBuffer: CMSampleBuffer) {
-        let action: (encoder: SegmentEncoder?, startGeneration: Int?) = phase.withLock { phase in
+        enum Action { case append(SegmentEncoder), start(Int), drop }
+        let action: Action = phase.withLock { phase in
             switch phase {
             case .active(let session):
-                return (session.encoder, nil)
+                return .append(session.encoder)
             case .starting, .unavailable:
-                return (nil, nil)
+                return .drop
             case .idle:
-                guard settings.isEnabled else { return (nil, nil) }
+                guard settings.isEnabled else { return .drop }
                 let next = generation.withLock { value in
                     value += 1
                     return value
                 }
                 phase = .starting(generation: next)
-                return (nil, next)
+                return .start(next)
             }
         }
-        if let encoder = action.encoder {
+        switch action {
+        case .append(let encoder):
             encoder.appendVideo(sampleBuffer)
-        } else if let startGeneration = action.startGeneration {
+        case .start(let startGeneration):
             let settings = settings
-            queue.async { [self] in startSession(generation: startGeneration, settings: settings) }
+            Task { await startSession(generation: startGeneration, settings: settings) }
+        case .drop:
+            break
         }
     }
 
@@ -147,26 +142,22 @@ final class RecordingController: @unchecked Sendable {
         if let directory = ended.hlsDirectory {
             try? FileManager.default.removeItem(at: directory)
         }
-        statusSubject.send(RecordingStatus())
+        publish(RecordingStatus())
     }
 
-    // MARK: - Queue-confined
-
-    private func startSession(generation startGeneration: Int, settings: RecordingSettings) {
-        var status = RecordingStatus()
-        var consumers = [SegmentConsumer]()
+    private func startSession(generation startGeneration: Int, settings: RecordingSettings) async {
+        var newStatus = RecordingStatus()
+        var consumers = [any SegmentConsumer]()
 
         if settings.saveToFile {
             let url = Self.recordingsDirectory.appendingPathComponent(Self.fileName(for: Date()))
             do {
-                let writer = try FileSegmentWriter(fileURL: url)
-                writer.onError = { [weak self] error in
+                consumers.append(try FileSegmentWriter(fileURL: url) { [weak self] error in
                     self?.reportFileError(error)
-                }
-                consumers.append(writer)
-                status.fileURL = url
+                })
+                newStatus.fileURL = url
             } catch {
-                status.error = "Can't save to \(url.deletingLastPathComponent().path): \(error.localizedDescription)"
+                newStatus.error = "Can't save to \(url.deletingLastPathComponent().path): \(error.localizedDescription)"
             }
         }
 
@@ -178,43 +169,48 @@ final class RecordingController: @unchecked Sendable {
             do {
                 let writer = try HLSPlaylistWriter(directory: directory)
                 let server = HLSServer(directory: directory)
-                try server.start()
+                try await server.start()
                 consumers.append(writer)
                 hlsServer = server
                 hlsDirectory = directory
-                status.isServingHLS = true
+                newStatus.isServingHLS = true
             } catch {
-                status.error = "Can't serve HLS on port \(HLSServer.defaultPort): \(error.localizedDescription)"
+                newStatus.error = "Can't serve HLS on port \(HLSServer.defaultPort): \(error.localizedDescription)"
             }
         }
 
         let session = Session(encoder: SegmentEncoder(consumers: consumers), hlsServer: hlsServer,
                               hlsDirectory: hlsDirectory)
+        let hasConsumers = !consumers.isEmpty
         let isCurrent = phase.withLock { phase in
             guard case .starting(let current) = phase, current == startGeneration else { return false }
-            phase = consumers.isEmpty ? .unavailable : .active(session)
+            phase = hasConsumers ? .active(session) : .unavailable
             return true
         }
-        guard isCurrent, !consumers.isEmpty else {
+        guard isCurrent, hasConsumers else {
             // The stream ended while starting, or nothing could start: undo.
             hlsServer?.stop()
             if let hlsDirectory { try? FileManager.default.removeItem(at: hlsDirectory) }
-            let emptyFile = isCurrent ? nil : status.fileURL
-            Task {
-                await session.encoder.finish()
-                if let emptyFile { try? FileManager.default.removeItem(at: emptyFile) }
+            await session.encoder.finish()
+            if !isCurrent, let emptyFile = newStatus.fileURL {
+                try? FileManager.default.removeItem(at: emptyFile)
             }
-            statusSubject.send(isCurrent ? status : RecordingStatus())
+            publish(isCurrent ? newStatus : RecordingStatus())
             return
         }
-        statusSubject.send(status)
+        publish(newStatus)
     }
 
-    private func reportFileError(_ error: Error) {
-        var failed = statusSubject.value
+    private func reportFileError(_ error: any Error) {
+        var failed = status.withLock { $0 }
         failed.fileURL = nil
         failed.error = "Recording stopped: \(error.localizedDescription)"
-        statusSubject.send(failed)
+        publish(failed)
+    }
+
+    private func publish(_ newStatus: RecordingStatus) {
+        status.withLock { $0 = newStatus }
+        statusContinuation.yield(newStatus)
     }
 
     private static func fileName(for date: Date) -> String {

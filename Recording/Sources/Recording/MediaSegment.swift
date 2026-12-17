@@ -20,9 +20,9 @@ public struct MediaSegment: Sendable {
     }
 }
 
-/// Receives the encoder's segments in order. `receive` must return quickly (do slow work on an own queue);
+/// Receives the encoder's segments, in order, through its own buffer: a slow consumer delays only itself.
 /// `finish` is called once, after the last segment.
-public protocol SegmentConsumer: AnyObject, Sendable {
-    func receive(_ segment: MediaSegment)
+public protocol SegmentConsumer: Sendable {
+    func receive(_ segment: MediaSegment) async
     func finish() async
 }

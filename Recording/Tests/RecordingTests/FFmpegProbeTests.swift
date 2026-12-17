@@ -65,54 +65,32 @@ struct FFmpegProbeTests {
         #expect(capabilities.missing(for: try #require(StreamTarget("rtmps://h/app/key"))) == ["protocol rtmps"])
     }
 
-    @Test func dockerLaunchArguments() {
-        let runner = FFmpegRunner.docker(dockerURL: URL(fileURLWithPath: "/d"), image: "img")
-        let interactive = runner.launch(["-version"], interactive: true)
-        #expect(interactive.executableURL.path == "/d")
-        #expect(interactive.arguments == ["run", "--rm", "-i", "--name", "cam2mac-ffmpeg", "img", "-version"])
-        #expect(runner.launch(["-version"], interactive: false).arguments == ["run", "--rm", "img", "-version"])
-        let binary = FFmpegRunner.executable(URL(fileURLWithPath: "/f")).launch(["-version"], interactive: true)
-        #expect(binary.executableURL.path == "/f" && binary.arguments == ["-version"])
-    }
-
     @Test func probeOfMissingExecutableThrowsNotFound() async {
         await #expect(throws: FFmpegProbeError.notFound) {
-            try await FFmpegProbe.probe(.executable(URL(fileURLWithPath: "/nonexistent/ffmpeg")))
-        }
-        await #expect(throws: FFmpegProbeError.notFound) {
-            try await FFmpegProbe.probe(.docker(dockerURL: URL(fileURLWithPath: "/nonexistent/docker"), image: "x"))
+            try await FFmpegProbe.probe(executableURL: URL(fileURLWithPath: "/nonexistent/ffmpeg"))
         }
     }
 
     @Test func probeOfNonFFmpegThrowsNotRunnable() async throws {
         let script = try FFmpegTestSupport.script("echo broken >&2; exit 3")
         await #expect {
-            try await FFmpegProbe.probe(.executable(script))
+            try await FFmpegProbe.probe(executableURL: script)
         } throws: { error in
             guard case FFmpegProbeError.notRunnable = error else { return false }
             return true
         }
     }
 
-    @Test func dockerNotRunningIsReported() async throws {
-        let docker = try FFmpegTestSupport.script(
-            "echo 'Cannot connect to the Docker daemon at unix:///x/docker.sock. Is the docker daemon running?' >&2; exit 1")
-        await #expect(throws: FFmpegProbeError.dockerNotRunning) {
-            try await FFmpegProbe.probe(.docker(dockerURL: docker, image: "x"))
+    @Test func notRunnableCarriesLastErrorLine() async throws {
+        let script = try FFmpegTestSupport.script("echo first >&2; echo 'dyld: Library not loaded' >&2; exit 1")
+        await #expect(throws: FFmpegProbeError.notRunnable("dyld: Library not loaded")) {
+            try await FFmpegProbe.probe(executableURL: script)
         }
     }
 
-    @Test func missingImageIsReported() async throws {
-        let docker = try FFmpegTestSupport.script(
-            "echo \"Unable to find image 'nope:1' locally\" >&2; echo 'pull access denied for nope' >&2; exit 125")
-        await #expect(throws: FFmpegProbeError.imageUnavailable("nope:1")) {
-            try await FFmpegProbe.probe(.docker(dockerURL: docker, image: "nope:1"))
-        }
-    }
-
-    @Test(.enabled(if: !FFmpegTestSupport.runners.isEmpty), arguments: FFmpegTestSupport.runners)
-    func probesRealFFmpeg(_ runner: FFmpegRunner) async throws {
-        let capabilities = try await FFmpegProbe.probe(runner)
+    @Test(.enabled(if: !FFmpegTestSupport.executables.isEmpty), arguments: FFmpegTestSupport.executables)
+    func probesRealFFmpeg(_ executable: URL) async throws {
+        let capabilities = try await FFmpegProbe.probe(executableURL: executable)
         #expect(capabilities.version.hasPrefix("ffmpeg version"))
         #expect(capabilities.missing(for: try #require(StreamTarget("rtp://h:5004"))).isEmpty)
     }

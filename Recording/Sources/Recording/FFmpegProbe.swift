@@ -22,26 +22,25 @@ public struct FFmpegCapabilities: Equatable, Sendable {
 }
 
 public enum FFmpegProbeError: Error, Equatable, Sendable {
-    /// The FFmpeg binary or the `docker` command isn't there (moved, renamed, uninstalled).
+    /// The FFmpeg binary isn't there (moved, renamed, uninstalled).
     case notFound
-    case dockerNotRunning
-    /// Docker can't find or pull the image.
-    case imageUnavailable(String)
     /// It ran but isn't a working FFmpeg; carries the last error line.
     case notRunnable(String)
 }
 
 public enum FFmpegProbe {
-    /// Runs FFmpeg's listings through `runner`. The first Docker probe may pull the image.
-    public static func probe(_ runner: FFmpegRunner) async throws(FFmpegProbeError) -> FFmpegCapabilities {
-        guard FileManager.default.isExecutableFile(atPath: runner.programURL.path) else { throw .notFound }
+    /// Runs the installed FFmpeg's listings.
+    public static func probe(executableURL: URL) async throws(FFmpegProbeError) -> FFmpegCapabilities {
+        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else { throw .notFound }
         var listings = [String]()
         for option in ["-version", "-demuxers", "-muxers", "-protocols"] {
-            let launch = runner.launch(["-hide_banner", option], interactive: false)
-            guard let result = await ProcessRunner.run(launch.executableURL, launch.arguments, timeout: 120) else {
+            guard let result = await ProcessRunner.run(executableURL, ["-hide_banner", option], timeout: .seconds(120)) else {
                 throw .notFound
             }
-            guard result.status == 0 else { throw error(from: result, runner: runner) }
+            guard result.status == 0 else {
+                throw .notRunnable(result.errorOutput.split(separator: "\n").last.map(String.init)
+                    ?? "exit status \(result.status)")
+            }
             listings.append(result.output)
         }
         guard listings[0].hasPrefix("ffmpeg version") else {
@@ -84,18 +83,5 @@ public enum FFmpegProbe {
             }
         }
         return names
-    }
-
-    private static func error(from result: ProcessRunner.Result, runner: FFmpegRunner) -> FFmpegProbeError {
-        let message = result.errorOutput
-        if case .docker(_, let image) = runner {
-            if message.contains("Cannot connect to the Docker daemon") { return .dockerNotRunning }
-            if message.contains("Unable to find image") || message.contains("pull access denied")
-                || message.contains("manifest unknown") {
-                return .imageUnavailable(image)
-            }
-        }
-        let lastLine = message.split(separator: "\n").last.map(String.init) ?? "exit status \(result.status)"
-        return .notRunnable(lastLine)
     }
 }
