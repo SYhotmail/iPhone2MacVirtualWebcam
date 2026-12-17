@@ -28,6 +28,8 @@ final class ServerManager: @unchecked Sendable {
     private let blurProcessor = BackgroundBlurMetalRenderer()
     /// Plays the phone's microphone into the Cam2Mac Microphone driver, when installed.
     private let microphoneFeed = MicrophoneFeed()
+    /// Saves and streams the effect-processed video and the phone's audio, when the user turned it on.
+    let recording = RecordingController()
     private var decodedFrameCancellable: Task<Void,Never>?
     private var _sharedFrameProvider: AnyPublisher<CMSampleBuffer, Never>!
     private let processedFramePublisher = PassthroughSubject<CMSampleBuffer, Never>()
@@ -78,6 +80,7 @@ final class ServerManager: @unchecked Sendable {
             onAudio: { [weak self] buffer in
                 guard let self else { return }
                 microphoneFeed.enqueue(buffer)
+                recording.audio(buffer)
                 let peak = buffer.peakLevel
                 audioMeter.withLock { meter in
                     meter = (max(meter.peak, peak), true)
@@ -278,6 +281,7 @@ final class ServerManager: @unchecked Sendable {
                 continue
             }
             processedFramePublisher.send(processedSampleBuffer)
+            recording.videoFrame(processedSampleBuffer)
         }
     }
 
@@ -304,6 +308,7 @@ final class ServerManager: @unchecked Sendable {
         hasLoggedAudio.withLock { $0 = false }
         microphoneFeed.stop()
         clearPendingDecodedFrames()
+        Task { [recording] in await recording.streamEnded() }
     }
     
     func stop() {
@@ -315,6 +320,7 @@ final class ServerManager: @unchecked Sendable {
         microphoneFeed.stop()
         hasLoggedAudio.withLock { $0 = false }
         Task {
+            await recording.streamEnded()
             await stopCore()
         }
     }

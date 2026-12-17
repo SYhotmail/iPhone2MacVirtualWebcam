@@ -269,6 +269,11 @@ struct ConnectView: View {
                 }
             }
 
+            Divider()
+                .overlay(palette.panelBorder)
+
+            recordingSection
+
             if let text = viewModel.installerNeedsApplicationsMoveTextMessage {
                 Label(text, systemImage: "arrow.up.right.square")
                     .font(.footnote.weight(.semibold))
@@ -286,6 +291,84 @@ struct ConnectView: View {
             RoundedRectangle(cornerRadius: ConnectViewLayout.cardCornerRadius, style: .continuous)
                 .stroke(palette.panelBorder, lineWidth: 1)
         }
+    }
+
+    private var recordingSection: some View {
+        VStack(alignment: .leading, spacing: ConnectViewLayout.actionSpacing) {
+            Text("Recording & Streaming")
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(palette.primaryText)
+
+            Text("Changes apply from the next phone connection.")
+                .font(.footnote)
+                .foregroundStyle(palette.secondaryText)
+
+            HStack {
+                Toggle(isOn: $viewModel.saveToFile) {
+                    Text("Save to file (with effects)")
+                        .font(.footnote)
+                        .foregroundStyle(palette.primaryText)
+                }
+                .toggleStyle(.checkbox)
+
+                Spacer()
+
+                Button("Show in Finder", systemImage: "folder", action: viewModel.revealRecordings)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+            }
+
+            Toggle(isOn: $viewModel.serveHLS) {
+                Text("Local network stream (HLS)")
+                    .font(.footnote)
+                    .foregroundStyle(palette.primaryText)
+            }
+            .toggleStyle(.checkbox)
+
+            if viewModel.serveHLS {
+                HStack(spacing: 6) {
+                    Text(viewModel.hlsURL)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(palette.secondaryText)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Button("Copy", systemImage: "doc.on.doc", action: viewModel.copyHLSURL)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(palette.secondaryText)
+                        .help("Copy the stream address")
+                }
+                .padding(.leading, 20)
+            }
+
+            if let summary = recordingSummary {
+                Label(summary, systemImage: "record.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.successColor)
+            }
+
+            if let error = viewModel.recordingStatus.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            }
+        }
+    }
+
+    /// "Recording — <file> · HLS on" while a phone streams with an output on.
+    private var recordingSummary: String? {
+        let status = viewModel.recordingStatus
+        var parts = [String]()
+        if let fileURL = status.fileURL {
+            parts.append("Recording — \(fileURL.lastPathComponent)")
+        }
+        if status.isServingHLS {
+            parts.append("HLS on")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var statusCard: some View {

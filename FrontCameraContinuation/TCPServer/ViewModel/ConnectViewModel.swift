@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import Observation
+import Recording
 import Transport
 import UniformTypeIdentifiers
 
@@ -32,6 +33,8 @@ final class ConnectViewModel {
     private(set) var microphoneLevel: Float?
     /// The Cam2Mac Microphone driver is installed, so other apps can record the phone.
     private(set) var isMicrophoneDriverInstalled = MicrophoneFeed.isDriverInstalled
+    /// What recording and streaming are doing for the current phone stream.
+    private(set) var recordingStatus = RecordingStatus()
     /// Non-nil while the pairing QR sheet is shown.
     var pairingInvitation: PairingInvitation?
 
@@ -82,6 +85,20 @@ final class ConnectViewModel {
         }
     }
 
+    /// Save the phone's video (with the effect) and audio to `~/Movies/Cam2Mac`, from the next phone stream.
+    var saveToFile: Bool {
+        didSet { manager.recording.settings.saveToFile = saveToFile }
+    }
+
+    /// Serve the phone's stream to the local network as HLS, from the next phone stream.
+    var serveHLS: Bool {
+        didSet { manager.recording.settings.serveHLS = serveHLS }
+    }
+
+    var hlsURL: String {
+        manager.recording.hlsURL
+    }
+
     var videoEffectOption: VideoEffectOption? {
         didSet {
             guard oldValue != videoEffectOption else {
@@ -110,6 +127,10 @@ final class ConnectViewModel {
         let savedOption = VideoEffectOption(rawValue: defaults.integer(forKey: Constants.videoEffectOption))
         videoEffectOption = savedOption
         manager.setVideoEffect(savedOption?.effect)
+
+        let recordingSettings = manager.recording.settings
+        saveToFile = recordingSettings.saveToFile
+        serveHLS = recordingSettings.serveHLS
 
         // Load auto-start setting
         autoStartReceiver = defaults.bool(forKey: Constants.autoStartReceiver)
@@ -484,6 +505,22 @@ final class ConnectViewModel {
         manager.pairingAuthority.remove(clientID: client.id)
     }
 
+    /// Shows the current (or last) recording in Finder, or the recordings folder.
+    func revealRecordings() {
+        if let fileURL = recordingStatus.fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL.resolvingSymlinksInPath()])
+        } else {
+            let directory = RecordingController.recordingsDirectory
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(directory.resolvingSymlinksInPath())
+        }
+    }
+
+    func copyHLSURL() {
+        pasteboard.clearContents()
+        pasteboard.setString(hlsURL, forType: .string)
+    }
+
     func copyConnectionAddress() {
         pasteboard.clearContents()
         pasteboard.setString(addressText, forType: .string)
@@ -509,6 +546,13 @@ final class ConnectViewModel {
                     self.isMicrophoneDriverInstalled = MicrophoneFeed.isDriverInstalled
                 }
                 self.microphoneLevel = level
+            }
+            .store(in: &cancellables)
+
+        manager.recording.statusPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [unowned self] status in
+                self.recordingStatus = status
             }
             .store(in: &cancellables)
 
