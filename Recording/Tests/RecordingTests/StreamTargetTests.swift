@@ -23,6 +23,12 @@ struct StreamTargetTests {
         #expect(try #require(StreamTarget(string)).format == "mpegts")
     }
 
+    @Test func udpSendsWholeTransportStreamPackets() throws {
+        #expect(try #require(StreamTarget("udp://239.0.0.1:1234")).url.absoluteString == "udp://239.0.0.1:1234?pkt_size=1316")
+        #expect(try #require(StreamTarget("udp://10.0.0.2:1234?pkt_size=188")).url.absoluteString
+            == "udp://10.0.0.2:1234?pkt_size=188")
+    }
+
     @Test func httpIsRejected() {
         #expect(StreamTarget("http://example.com/live") == nil)
     }
