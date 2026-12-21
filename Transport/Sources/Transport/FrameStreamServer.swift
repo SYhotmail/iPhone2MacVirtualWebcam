@@ -3,6 +3,10 @@ import Foundation
 import Network
 
 /// Shared observable server state for UI-facing consumers.
+///
+/// `@unchecked` because Combine's subjects aren't marked `Sendable`, though `send` and `value`
+/// are thread-safe (subjects lock internally). The server updates them from its actor and the
+/// Mac app subscribes from the main actor; every stored property is a `let`.
 public final class FrameStreamServerState: @unchecked Sendable {
     public let connectionState = CurrentValueSubject<TransportConnectionState, Never>(.setup)
     public let listenerState = CurrentValueSubject<TransportListenerState, Never>(.setup)

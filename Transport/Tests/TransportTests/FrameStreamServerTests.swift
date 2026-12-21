@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 import Testing
 @testable import Transport
 
@@ -330,22 +331,45 @@ private actor StreamUnavailableRecorder {
     }
 }
 
-private final class MockTransportListener: @unchecked Sendable, TransportListener {
-    var state: TransportListenerState = .setup
-    var stateUpdateHandler: (@Sendable (TransportListenerState) -> Void)?
-    var newConnectionHandler: (@Sendable (any TransportConnection) -> Void)?
-    var service: NWListener.Service?
-    var serviceNameRegisteredHandler: (@Sendable (String) -> Void)?
+private final class MockTransportListener: Sendable, TransportListener {
+    private struct Mock {
+        var state: TransportListenerState = .setup
+        var stateUpdateHandler: (@Sendable (TransportListenerState) -> Void)?
+        var newConnectionHandler: (@Sendable (any TransportConnection) -> Void)?
+        var service: NWListener.Service?
+        var serviceNameRegisteredHandler: (@Sendable (String) -> Void)?
+        var startedQueues = [DispatchQueue]()
+        var cancelCallCount = 0
+    }
 
-    private(set) var startedQueues = [DispatchQueue]()
-    private(set) var cancelCallCount = 0
+    private let mock = Mutex(Mock())
+
+    var state: TransportListenerState { mock.withLock { $0.state } }
+    var stateUpdateHandler: (@Sendable (TransportListenerState) -> Void)? {
+        get { mock.withLock { $0.stateUpdateHandler } }
+        set { mock.withLock { $0.stateUpdateHandler = newValue } }
+    }
+    var newConnectionHandler: (@Sendable (any TransportConnection) -> Void)? {
+        get { mock.withLock { $0.newConnectionHandler } }
+        set { mock.withLock { $0.newConnectionHandler = newValue } }
+    }
+    var service: NWListener.Service? {
+        get { mock.withLock { $0.service } }
+        set { mock.withLock { $0.service = newValue } }
+    }
+    var serviceNameRegisteredHandler: (@Sendable (String) -> Void)? {
+        get { mock.withLock { $0.serviceNameRegisteredHandler } }
+        set { mock.withLock { $0.serviceNameRegisteredHandler = newValue } }
+    }
+    var startedQueues: [DispatchQueue] { mock.withLock { $0.startedQueues } }
+    var cancelCallCount: Int { mock.withLock { $0.cancelCallCount } }
 
     func start(queue: DispatchQueue) {
-        startedQueues.append(queue)
+        mock.withLock { $0.startedQueues.append(queue) }
     }
 
     func cancel() {
-        cancelCallCount += 1
+        mock.withLock { $0.cancelCallCount += 1 }
     }
 
     func simulateNewConnection(_ connection: any TransportConnection) {
@@ -353,60 +377,92 @@ private final class MockTransportListener: @unchecked Sendable, TransportListene
     }
 }
 
-private final class MockTransportConnection: @unchecked Sendable, TransportConnection {
+private final class MockTransportConnection: Sendable, TransportConnection {
     struct ReceiveRequest: Equatable {
         let minimumIncompleteLength: Int
         let maximumLength: Int
     }
 
-    var state: TransportConnectionState = .setup
-    var stateUpdateHandler: (@Sendable (TransportConnectionState) -> Void)?
-    var pathUpdateHandler: (@Sendable (NWPath) -> Void)?
-    var viabilityUpdateHandler: (@Sendable (Bool) -> Void)?
-    var betterPathUpdateHandler: (@Sendable (Bool) -> Void)?
+    private struct Mock {
+        var state: TransportConnectionState = .setup
+        var stateUpdateHandler: (@Sendable (TransportConnectionState) -> Void)?
+        var pathUpdateHandler: (@Sendable (NWPath) -> Void)?
+        var viabilityUpdateHandler: (@Sendable (Bool) -> Void)?
+        var betterPathUpdateHandler: (@Sendable (Bool) -> Void)?
+        var startedQueues = [DispatchQueue]()
+        var cancelCallCount = 0
+        var forceCancelCallCount = 0
+        var sentPayloads = [Data]()
+        var receiveRequests = [ReceiveRequest]()
+        var receiveResults: [Result<Data, Error>]
+    }
 
-    private(set) var startedQueues = [DispatchQueue]()
-    private(set) var cancelCallCount = 0
-    private(set) var forceCancelCallCount = 0
-    private(set) var sentPayloads = [Data]()
-    private(set) var receiveRequests = [ReceiveRequest]()
-    private var receiveResults: [Result<Data, Error>]
+    private let mock: Mutex<Mock>
     private let endsWhenEmpty: Bool
 
+    var state: TransportConnectionState {
+        get { mock.withLock { $0.state } }
+        set { mock.withLock { $0.state = newValue } }
+    }
+    var stateUpdateHandler: (@Sendable (TransportConnectionState) -> Void)? {
+        get { mock.withLock { $0.stateUpdateHandler } }
+        set { mock.withLock { $0.stateUpdateHandler = newValue } }
+    }
+    var pathUpdateHandler: (@Sendable (NWPath) -> Void)? {
+        get { mock.withLock { $0.pathUpdateHandler } }
+        set { mock.withLock { $0.pathUpdateHandler = newValue } }
+    }
+    var viabilityUpdateHandler: (@Sendable (Bool) -> Void)? {
+        get { mock.withLock { $0.viabilityUpdateHandler } }
+        set { mock.withLock { $0.viabilityUpdateHandler = newValue } }
+    }
+    var betterPathUpdateHandler: (@Sendable (Bool) -> Void)? {
+        get { mock.withLock { $0.betterPathUpdateHandler } }
+        set { mock.withLock { $0.betterPathUpdateHandler = newValue } }
+    }
+
+    var startedQueues: [DispatchQueue] { mock.withLock { $0.startedQueues } }
+    var cancelCallCount: Int { mock.withLock { $0.cancelCallCount } }
+    var forceCancelCallCount: Int { mock.withLock { $0.forceCancelCallCount } }
+    var sentPayloads: [Data] { mock.withLock { $0.sentPayloads } }
+    var receiveRequests: [ReceiveRequest] { mock.withLock { $0.receiveRequests } }
+
     init(receiveResults: [Result<Data, Error>], endsWhenEmpty: Bool = true) {
-        self.receiveResults = receiveResults
+        mock = Mutex(Mock(receiveResults: receiveResults))
         self.endsWhenEmpty = endsWhenEmpty
     }
 
     func start(queue: DispatchQueue) {
-        startedQueues.append(queue)
+        mock.withLock { $0.startedQueues.append(queue) }
     }
 
     func cancel() {
-        cancelCallCount += 1
+        mock.withLock { $0.cancelCallCount += 1 }
     }
 
     func forceCancel() {
-        forceCancelCallCount += 1
+        mock.withLock { $0.forceCancelCallCount += 1 }
     }
 
     func send(content: Data?) async throws {
         if let content {
-            sentPayloads.append(content)
+            mock.withLock { $0.sentPayloads.append(content) }
         }
     }
 
     func receive(minimumIncompleteLength: Int, maximumLength: Int) async throws -> TransportReceiveResult {
-        receiveRequests.append(.init(minimumIncompleteLength: minimumIncompleteLength,
-                                     maximumLength: maximumLength))
-        guard receiveResults.isEmpty == false else {
+        let next = mock.withLock { mock -> Result<Data, Error>? in
+            mock.receiveRequests.append(.init(minimumIncompleteLength: minimumIncompleteLength,
+                                              maximumLength: maximumLength))
+            return mock.receiveResults.isEmpty ? nil : mock.receiveResults.removeFirst()
+        }
+        guard let next else {
             if !endsWhenEmpty {
                 try await Task.sleep(for: .seconds(60))
             }
             return TransportReceiveResult(data: Data(), contentContext: nil, isComplete: true)
         }
 
-        let next = receiveResults.removeFirst()
         switch next {
         case .success(let data):
             return TransportReceiveResult(data: data, contentContext: nil, isComplete: false)
@@ -416,14 +472,16 @@ private final class MockTransportConnection: @unchecked Sendable, TransportConne
     }
 
     func simulateState(_ newState: TransportConnectionState) {
-        state = newState
-        stateUpdateHandler?(newState)
+        let handler = mock.withLock { mock in
+            mock.state = newState
+            return mock.stateUpdateHandler
+        }
+        handler?(newState)
     }
 }
 
-private final class MessageCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var messages = [ControlMessage]()
-    func append(_ message: ControlMessage) { lock.withLock { messages.append(message) } }
-    func snapshot() -> [ControlMessage] { lock.withLock { messages } }
+private final class MessageCollector: Sendable {
+    private let messages = Mutex([ControlMessage]())
+    func append(_ message: ControlMessage) { messages.withLock { $0.append(message) } }
+    func snapshot() -> [ControlMessage] { messages.withLock { $0 } }
 }

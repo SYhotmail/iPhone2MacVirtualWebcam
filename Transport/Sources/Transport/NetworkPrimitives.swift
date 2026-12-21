@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 
 public enum TransportNetworkProtocol: Sendable {
     case tcp
@@ -150,8 +151,6 @@ final class NWConnectionAdapter: TransportConnection {
     }
 }
 
-extension NWConnectionAdapter: @unchecked Sendable {}
-
 protocol TransportListener: AnyObject, Sendable {
     var state: TransportListenerState { get }
     var stateUpdateHandler: (@Sendable (TransportListenerState) -> Void)? { get set }
@@ -170,7 +169,12 @@ final class NWListenerAdapter: TransportListener {
     /// QUIC listeners accept whole tunnels instead of single streams; the control stream is picked from each.
     private let acceptsQUICTunnels: Bool
     private let tunnelQueue = DispatchQueue(label: "transport.quic.tunnels")
-    private var connectionHandler: (@Sendable (any TransportConnection) -> Void)?
+    private let handlers = Mutex(Handlers())
+
+    private struct Handlers {
+        var newConnection: (@Sendable (any TransportConnection) -> Void)?
+        var serviceNameRegistered: (@Sendable (String) -> Void)?
+    }
 
     init(listener: NWListener) {
         self.listener = listener
@@ -198,9 +202,9 @@ final class NWListenerAdapter: TransportListener {
     }
 
     var newConnectionHandler: (@Sendable (any TransportConnection) -> Void)? {
-        get { connectionHandler }
+        get { handlers.withLock { $0.newConnection } }
         set {
-            connectionHandler = newValue
+            handlers.withLock { $0.newConnection = newValue }
             if acceptsQUICTunnels {
                 listener.newConnectionGroupHandler = { [tunnelQueue] group in
                     QUICTunnelAcceptor(group: group, queue: tunnelQueue) { stream in
@@ -221,8 +225,10 @@ final class NWListenerAdapter: TransportListener {
     }
 
     var serviceNameRegisteredHandler: (@Sendable (String) -> Void)? {
-        didSet {
-            let handler = serviceNameRegisteredHandler
+        get { handlers.withLock { $0.serviceNameRegistered } }
+        set {
+            handlers.withLock { $0.serviceNameRegistered = newValue }
+            let handler = newValue
             listener.serviceRegistrationUpdateHandler = { change in
                 if case let .add(.service(name, _, _, _)) = change {
                     handler?(name)
@@ -239,6 +245,4 @@ final class NWListenerAdapter: TransportListener {
         listener.cancel()
     }
 }
-
-extension NWListenerAdapter: @unchecked Sendable {}
 
