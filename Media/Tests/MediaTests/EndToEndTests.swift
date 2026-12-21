@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import Network
+import Synchronization
 import Testing
 @testable import Transport
 @testable import Media
@@ -81,9 +82,8 @@ private func pushFrames(to sender: MediaSender, for duration: Duration, until do
     }
 }
 
-private final class Counter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    var value: Int { lock.withLock { count } }
-    func increment() { lock.withLock { count += 1 } }
+private final class Counter: Sendable {
+    private let count = Mutex(0)
+    var value: Int { count.withLock { $0 } }
+    func increment() { count.withLock { $0 += 1 } }
 }
