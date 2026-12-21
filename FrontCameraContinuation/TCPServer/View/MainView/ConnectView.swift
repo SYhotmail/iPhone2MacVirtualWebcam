@@ -377,13 +377,10 @@ struct ConnectView: View {
                     Text("FFmpeg: \(viewModel.ffmpegDescription)")
                         .font(.caption)
                         .foregroundStyle(palette.secondaryText)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
 
                     Spacer()
-
-                    Button("Choose…", action: viewModel.chooseFFmpeg)
-                        .font(.caption)
 
                     Button("Check Again", systemImage: "arrow.clockwise") {
                         viewModel.checkFFmpeg(refresh: true)

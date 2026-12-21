@@ -11,8 +11,8 @@
 		B10000010000000000000001 /* Media in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000001 /* Media */; };
 		B10000010000000000000002 /* Media in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000002 /* Media */; };
 		B10000010000000000000003 /* Transport in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000003 /* Transport */; };
-		B10000010000000000000005 /* Recording in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000005 /* Recording */; };
 		B10000010000000000000004 /* Transport in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000004 /* Transport */; };
+		B10000010000000000000005 /* Recording in Frameworks */ = {isa = PBXBuildFile; productRef = B10000050000000000000005 /* Recording */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */

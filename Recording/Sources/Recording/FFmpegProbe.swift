@@ -31,11 +31,15 @@ public enum FFmpegProbeError: Error, Equatable, Sendable {
 public enum FFmpegProbe {
     /// Runs the installed FFmpeg's listings.
     public static func probe(executableURL: URL) async throws(FFmpegProbeError) -> FFmpegCapabilities {
-        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else { throw .notFound }
+        // Existence only: inside the sandbox a picked folder's files can report "not executable" yet run.
+        guard FileManager.default.fileExists(atPath: executableURL.path) else { throw .notFound }
         var listings = [String]()
         for option in ["-version", "-demuxers", "-muxers", "-protocols"] {
-            guard let result = await ProcessRunner.run(executableURL, ["-hide_banner", option], timeout: .seconds(120)) else {
-                throw .notFound
+            let result: ProcessRunner.Result
+            do {
+                result = try await ProcessRunner.run(executableURL, ["-hide_banner", option], timeout: .seconds(120))
+            } catch {
+                throw .notRunnable("Can't launch \(executableURL.path): \(error.localizedDescription)")
             }
             guard result.status == 0 else {
                 throw .notRunnable(result.errorOutput.split(separator: "\n").last.map(String.init)

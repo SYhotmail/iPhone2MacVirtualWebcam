@@ -123,11 +123,11 @@ final class ConnectViewModel {
         StreamTarget(streamURL) != nil
     }
 
-    /// The chosen FFmpeg's version, "Not chosen", or why it can't be used.
-    private(set) var ffmpegDescription = "Not chosen"
+    /// The installed FFmpeg's version, or why it can't be used.
+    private(set) var ffmpegDescription = "Checking…"
     private(set) var ffmpegCapabilities: FFmpegCapabilities?
 
-    /// What the chosen FFmpeg lacks for the current URL.
+    /// What the installed FFmpeg lacks for the current URL.
     var ffmpegMissing: [String] {
         guard let ffmpegCapabilities, let target = StreamTarget(streamURL) else { return [] }
         return ffmpegCapabilities.missing(for: target)
@@ -176,7 +176,6 @@ final class ConnectViewModel {
         let savedStreamURL = StreamURLStore.load() ?? ""
         streamURL = savedStreamURL
         manager.recording.streamTarget = StreamTarget(savedStreamURL)
-        manager.recording.ffmpegExecutable = FFmpegLocationStore.resolve(defaults: defaults)
 
         // Load auto-start setting
         autoStartReceiver = defaults.bool(forKey: Constants.autoStartReceiver)
@@ -186,6 +185,8 @@ final class ConnectViewModel {
             setBackgroundImage(at: URL(fileURLWithPath: imagePath))
         }
 
+        // Left by builds that asked for the Homebrew folder in an open panel (the sandbox can't run what's picked there).
+        defaults.removeObject(forKey: "macFFmpegBookmark")
         bind()
     }
 
@@ -562,45 +563,13 @@ final class ConnectViewModel {
         }
     }
 
-    /// Asks for the Homebrew folder (or a self-contained ffmpeg file), then checks its ffmpeg.
-    func chooseFFmpeg() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        // The sandbox can't look there before the user picks it, so go by the Mac's architecture.
-        #if arch(arm64)
-        let homebrew = "/opt/homebrew"
-        #else
-        let homebrew = "/usr/local"
-        #endif
-        panel.directoryURL = URL(fileURLWithPath: homebrew, isDirectory: true)
-        panel.message = "Choose your Homebrew folder (\(homebrew)) so Cam2Mac can run its ffmpeg. "
-            + "Cam2Mac only reads it."
-        panel.prompt = "Use This Folder"
-        guard panel.runModal() == .OK, let location = panel.url else { return }
-        guard FFmpegLocationStore.executable(in: location) != nil else {
-            ffmpegCapabilities = nil
-            ffmpegDescription = "No ffmpeg in \(location.path)/bin: install it with `brew install ffmpeg`"
-            return
-        }
-        do {
-            try FFmpegLocationStore.save(location, defaults: defaults)
-        } catch {
-            ffmpegCapabilities = nil
-            ffmpegDescription = "Can't keep access to \(location.path): \(error.localizedDescription)"
-            return
-        }
-        manager.recording.ffmpegExecutable = FFmpegLocationStore.resolve(defaults: defaults)
-        checkFFmpeg(refresh: true)
-    }
-
-    /// Checks what the chosen FFmpeg can do; `refresh` probes again (e.g. after reinstalling it).
+    /// Finds Homebrew's FFmpeg and checks what it can do; `refresh` probes again (e.g. after `brew upgrade`).
     func checkFFmpeg(refresh: Bool = false) {
-        guard let executable = manager.recording.ffmpegExecutable else {
+        let executable = RecordingController.installedFFmpeg()
+        manager.recording.ffmpegExecutable = executable
+        guard let executable else {
             ffmpegCapabilities = nil
-            let wasChosen = defaults.data(forKey: FFmpegLocationStore.defaultsKey) != nil
-            ffmpegDescription = wasChosen ? RecordingController.describe(.notFound) : "Not chosen"
+            ffmpegDescription = RecordingController.ffmpegNotInstalled
             return
         }
         ffmpegDescription = "Checking…"

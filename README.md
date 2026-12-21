@@ -215,7 +215,7 @@ The `Recording & Streaming` section of `Cam2Mac.app` has three checkboxes. They 
   brew install ffmpeg
   ```
 
-  then click `Choose…` and pick your Homebrew folder, `/opt/homebrew` (`/usr/local` on Intel Macs). Cam2Mac is sandboxed, so it needs read access to that folder to run Homebrew's ffmpeg and load its libraries; it only reads it. A self-contained (static) ffmpeg file can be picked directly instead. The app shows the FFmpeg version, or what's missing. The URL is kept in your Keychain. If FFmpeg stops (wrong key, server unreachable), the app shows FFmpeg's last error, and the file and HLS outputs carry on.
+  Cam2Mac finds it in `/opt/homebrew/bin` (or `/usr/local/bin` on Intel Macs); after installing, click the refresh button next to the FFmpeg line. The app stays sandboxed, with read-only access to those two Homebrew folders so it can run Homebrew's ffmpeg and its libraries. It shows the FFmpeg version, or what's missing. The URL is kept in your Keychain. If FFmpeg stops (wrong key, server unreachable), the app shows FFmpeg's last error, and the file and HLS outputs carry on.
 
 ### On an Android Phone
 

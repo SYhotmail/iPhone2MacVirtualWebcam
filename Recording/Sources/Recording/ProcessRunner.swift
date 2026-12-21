@@ -8,8 +8,8 @@ enum ProcessRunner {
         let errorOutput: String
     }
 
-    /// nil when the program can't be launched. A program still running after `timeout` is terminated.
-    static func run(_ executableURL: URL, _ arguments: [String], timeout: Duration) async -> Result? {
+    /// Throws when the program can't be launched. A program still running after `timeout` is terminated.
+    static func run(_ executableURL: URL, _ arguments: [String], timeout: Duration) async throws -> Result {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
@@ -23,11 +23,7 @@ enum ProcessRunner {
             exit.yield(process.terminationStatus)
             exit.finish()
         }
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
+        try process.run()
         let watchdog = Task {
             try await Task.sleep(for: timeout)
             if process.isRunning { process.terminate() }

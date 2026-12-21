@@ -85,7 +85,16 @@ final class RecordingController: Sendable {
         set { currentSettings.withLock { $0 = newValue } }
     }
 
-    /// The FFmpeg program to stream with (already accessible to the sandbox).
+    /// Where Homebrew installs FFmpeg (Apple silicon, then Intel). The app's entitlements give the sandbox read-only
+    /// access to these folders: a program picked in an open panel can be read but never run in the sandbox.
+    static let ffmpegLocations = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+    static let ffmpegNotInstalled = "Not installed: run `brew install ffmpeg`, then check again"
+
+    static func installedFFmpeg() -> URL? {
+        ffmpegLocations.first { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
+
+    /// The FFmpeg program to stream with.
     var ffmpegExecutable: URL? {
         get { ffmpegSetup.withLock { $0.executable } }
         set { ffmpegSetup.withLock { $0.executable = newValue } }
@@ -110,7 +119,7 @@ final class RecordingController: Sendable {
     static func describe(_ error: FFmpegProbeError) -> String {
         switch error {
         case .notFound:
-            "FFmpeg isn't where it was: choose it again"
+            "FFmpeg isn't installed any more: run `brew install ffmpeg`"
         case .notRunnable(let line):
             "FFmpeg doesn't run: \(line)"
         }
@@ -286,13 +295,13 @@ final class RecordingController: Sendable {
     private func prepareFFmpeg() async -> Result<(executable: URL, target: StreamTarget), FFmpegUnavailable> {
         let (executable, target) = ffmpegSetup.withLock { ($0.executable, $0.target) }
         guard let executable else {
-            return .failure(FFmpegUnavailable(message: "Choose FFmpeg in Cam2Mac (not chosen yet, or it moved)"))
+            return .failure(FFmpegUnavailable(message: Self.ffmpegNotInstalled))
         }
         guard let target else {
             return .failure(FFmpegUnavailable(message: "Enter an rtmp, rtmps, rtp, srt or udp URL"))
         }
         // The probe is cached per run: catch a binary removed or replaced since (e.g. by `brew upgrade`).
-        let isThere = FileManager.default.isExecutableFile(atPath: executable.path)
+        let isThere = FileManager.default.fileExists(atPath: executable.path)
         let capabilities: FFmpegCapabilities
         do throws(FFmpegProbeError) {
             capabilities = try await probeFFmpeg(executable, refresh: !isThere)
