@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 
 // A QUIC connection ("tunnel") between a sender and the Mac carries one bidirectional stream for
 // pairing and control messages (WebRTC signaling); media travels over WebRTC. Network.framework
@@ -9,15 +10,18 @@ import Network
 ///
 /// A client's multiplex group also opens an implicit stream that never carries data, so the
 /// first stream to become ready is the control stream and the others are cancelled.
-final class QUICTunnelAcceptor: @unchecked Sendable {
+final class QUICTunnelAcceptor: Sendable {
+    private struct State {
+        var candidates = [NWConnection]()
+        var hasControlStream = false
+    }
+
     private let group: NWConnectionGroup
     private let queue: DispatchQueue
-    private let onControlStream: (NWConnectionAdapter) -> Void
-    // Confined to `queue`.
-    private var candidates = [NWConnection]()
-    private var hasControlStream = false
+    private let onControlStream: @Sendable (NWConnectionAdapter) -> Void
+    private let state = Mutex(State())
 
-    init(group: NWConnectionGroup, queue: DispatchQueue, onControlStream: @escaping (NWConnectionAdapter) -> Void) {
+    init(group: NWConnectionGroup, queue: DispatchQueue, onControlStream: @escaping @Sendable (NWConnectionAdapter) -> Void) {
         self.group = group
         self.queue = queue
         self.onControlStream = onControlStream
@@ -31,8 +35,11 @@ final class QUICTunnelAcceptor: @unchecked Sendable {
         group.stateUpdateHandler = { [self] state in
             switch state {
             case .failed, .cancelled:
+                let candidates = self.state.withLock { state in
+                    defer { state.candidates.removeAll() }
+                    return state.candidates
+                }
                 candidates.forEach { $0.cancel() }
-                candidates.removeAll()
                 group.newConnectionHandler = nil
                 group.stateUpdateHandler = nil
             default:
@@ -43,18 +50,22 @@ final class QUICTunnelAcceptor: @unchecked Sendable {
     }
 
     private func accept(_ stream: NWConnection) {
-        guard !hasControlStream else {
+        let accepted = state.withLock { state in
+            guard !state.hasControlStream else { return false }
+            state.candidates.append(stream)
+            return true
+        }
+        guard accepted else {
             stream.cancel()
             return
         }
-        candidates.append(stream)
         stream.stateUpdateHandler = { [weak self, weak stream] state in
             guard let self, let stream else { return }
             switch state {
             case .ready:
                 select(stream)
             case .failed, .cancelled:
-                candidates.removeAll { $0 === stream }
+                self.state.withLock { $0.candidates.removeAll { $0 === stream } }
             default:
                 break
             }
@@ -63,10 +74,14 @@ final class QUICTunnelAcceptor: @unchecked Sendable {
     }
 
     private func select(_ stream: NWConnection) {
-        guard !hasControlStream else { return }
-        hasControlStream = true
-        candidates.filter { $0 !== stream }.forEach { $0.cancel() }
-        candidates.removeAll()
+        let others = state.withLock { state -> [NWConnection]? in
+            guard !state.hasControlStream else { return nil }
+            state.hasControlStream = true
+            defer { state.candidates.removeAll() }
+            return state.candidates.filter { $0 !== stream }
+        }
+        guard let others else { return }
+        others.forEach { $0.cancel() }
         stream.stateUpdateHandler = nil
         onControlStream(NWConnectionAdapter(connection: stream, group: group, isStarted: true))
     }
@@ -76,26 +91,30 @@ final class QUICTunnelAcceptor: @unchecked Sendable {
 ///
 /// A Bonjour service endpoint is resolved to an address first: on iOS 18, creating a multiplex
 /// group for a `.service` endpoint traps inside Network.framework.
-final class QUICClientConnection: TransportConnection, @unchecked Sendable {
+final class QUICClientConnection: TransportConnection {
     /// A multiplex group reports `waiting` for a moment before `ready` even on a healthy path;
     /// only a wait longer than this is reported.
     static let waitingGracePeriod: TimeInterval = 2
 
+    private struct State {
+        var resolver: NWConnection?
+        var group: NWConnectionGroup?
+        var isCancelled = false
+        var stream: NWConnectionAdapter?
+        var queue: DispatchQueue?
+        /// Bumped by each scheduled or cancelled waiting report; a delayed report only fires if
+        /// it is still the latest.
+        var waitingReportGeneration = 0
+        var connectionState: TransportConnectionState = .setup
+        var stateUpdateHandler: (@Sendable (TransportConnectionState) -> Void)?
+        var pathUpdateHandler: (@Sendable (NWPath) -> Void)?
+        var viabilityUpdateHandler: (@Sendable (Bool) -> Void)?
+        var betterPathUpdateHandler: (@Sendable (Bool) -> Void)?
+    }
+
     private let endpoint: NWEndpoint
     private let parameters: NWParameters
-    private let lock = NSLock()
-    private var resolver: NWConnection?
-    private var group: NWConnectionGroup?
-    private var isCancelled = false
-    private var stream: NWConnectionAdapter?
-    private var queue: DispatchQueue?
-    private var pendingWaitingReport: DispatchWorkItem?
-    private var _state: TransportConnectionState = .setup
-    private var _stateUpdateHandler: (@Sendable (TransportConnectionState) -> Void)?
-
-    var pathUpdateHandler: (@Sendable (NWPath) -> Void)?
-    var viabilityUpdateHandler: (@Sendable (Bool) -> Void)?
-    var betterPathUpdateHandler: (@Sendable (Bool) -> Void)?
+    private let lockedState = Mutex(State())
 
     init(to endpoint: NWEndpoint, using parameters: NWParameters) {
         self.endpoint = endpoint
@@ -103,16 +122,31 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
     }
 
     var state: TransportConnectionState {
-        lock.withLock { _state }
+        lockedState.withLock { $0.connectionState }
     }
 
     var stateUpdateHandler: (@Sendable (TransportConnectionState) -> Void)? {
-        get { lock.withLock { _stateUpdateHandler } }
-        set { lock.withLock { _stateUpdateHandler = newValue } }
+        get { lockedState.withLock { $0.stateUpdateHandler } }
+        set { lockedState.withLock { $0.stateUpdateHandler = newValue } }
+    }
+
+    var pathUpdateHandler: (@Sendable (NWPath) -> Void)? {
+        get { lockedState.withLock { $0.pathUpdateHandler } }
+        set { lockedState.withLock { $0.pathUpdateHandler = newValue } }
+    }
+
+    var viabilityUpdateHandler: (@Sendable (Bool) -> Void)? {
+        get { lockedState.withLock { $0.viabilityUpdateHandler } }
+        set { lockedState.withLock { $0.viabilityUpdateHandler = newValue } }
+    }
+
+    var betterPathUpdateHandler: (@Sendable (Bool) -> Void)? {
+        get { lockedState.withLock { $0.betterPathUpdateHandler } }
+        set { lockedState.withLock { $0.betterPathUpdateHandler = newValue } }
     }
 
     func start(queue: DispatchQueue) {
-        lock.withLock { self.queue = queue }
+        lockedState.withLock { $0.queue = queue }
         report(.preparing)
         if case .service = endpoint {
             resolveService(queue: queue)
@@ -136,9 +170,9 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
     }
 
     private func markCancelled() -> (NWConnection?, NWConnectionAdapter?, NWConnectionGroup?) {
-        lock.withLock {
-            isCancelled = true
-            return (resolver, stream, group)
+        lockedState.withLock { state in
+            state.isCancelled = true
+            return (state.resolver, state.stream, state.group)
         }
     }
 
@@ -168,9 +202,9 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
                 break
             }
         }
-        let started = lock.withLock {
-            guard !isCancelled else { return false }
-            self.resolver = resolver
+        let started = lockedState.withLock { state in
+            guard !state.isCancelled else { return false }
+            state.resolver = resolver
             return true
         }
         if started {
@@ -185,9 +219,9 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
         group.stateUpdateHandler = { [weak self] state in
             self?.handleGroupState(state)
         }
-        let started = lock.withLock {
-            guard !isCancelled else { return false }
-            self.group = group
+        let started = lockedState.withLock { state in
+            guard !state.isCancelled else { return false }
+            state.group = group
             return true
         }
         if started {
@@ -204,7 +238,7 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
     }
 
     private func requireStream() throws -> NWConnectionAdapter {
-        guard let stream = lock.withLock({ stream }) else {
+        guard let stream = lockedState.withLock({ $0.stream }) else {
             throw NWError.posix(.ENOTCONN)
         }
         return stream
@@ -229,50 +263,46 @@ final class QUICClientConnection: TransportConnection, @unchecked Sendable {
     }
 
     private func openControlStream() {
-        guard let (queue, group) = lock.withLock({ () -> (DispatchQueue, NWConnectionGroup)? in
-                  guard stream == nil, let queue, let group else { return nil }
-                  return (queue, group)
-              }),
-              let connection = NWConnection(from: group) else {
+        let opening = lockedState.withLock { state -> (DispatchQueue, NWConnectionGroup, State)? in
+            guard state.stream == nil, let queue = state.queue, let group = state.group else { return nil }
+            return (queue, group, state)
+        }
+        guard let (queue, group, handlers) = opening, let connection = NWConnection(from: group) else {
             return
         }
         let stream = NWConnectionAdapter(connection: connection, group: group)
-        stream.pathUpdateHandler = pathUpdateHandler
-        stream.viabilityUpdateHandler = viabilityUpdateHandler
-        stream.betterPathUpdateHandler = betterPathUpdateHandler
+        stream.pathUpdateHandler = handlers.pathUpdateHandler
+        stream.viabilityUpdateHandler = handlers.viabilityUpdateHandler
+        stream.betterPathUpdateHandler = handlers.betterPathUpdateHandler
         stream.stateUpdateHandler = { [weak self] state in
             if state != .setup {
                 self?.report(state)
             }
         }
-        lock.withLock { self.stream = stream }
+        lockedState.withLock { $0.stream = stream }
         stream.start(queue: queue)
     }
 
     private func scheduleWaitingReport(_ error: NWError) {
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.report(.waiting(TransportNetworkError(error)))
+        let (generation, queue) = lockedState.withLock { state in
+            state.waitingReportGeneration += 1
+            return (state.waitingReportGeneration, state.queue)
         }
-        let queue = lock.withLock {
-            pendingWaitingReport?.cancel()
-            pendingWaitingReport = workItem
-            return self.queue
+        queue?.asyncAfter(deadline: .now() + Self.waitingGracePeriod) { [weak self] in
+            guard let self, lockedState.withLock({ $0.waitingReportGeneration == generation }) else { return }
+            report(.waiting(TransportNetworkError(error)))
         }
-        queue?.asyncAfter(deadline: .now() + Self.waitingGracePeriod, execute: workItem)
     }
 
     private func cancelWaitingReport() {
-        lock.withLock {
-            pendingWaitingReport?.cancel()
-            pendingWaitingReport = nil
-        }
+        lockedState.withLock { $0.waitingReportGeneration += 1 }
     }
 
-    private func report(_ state: TransportConnectionState) {
-        let handler = lock.withLock {
-            _state = state
-            return _stateUpdateHandler
+    private func report(_ connectionState: TransportConnectionState) {
+        let handler = lockedState.withLock { state in
+            state.connectionState = connectionState
+            return state.stateUpdateHandler
         }
-        handler?(state)
+        handler?(connectionState)
     }
 }

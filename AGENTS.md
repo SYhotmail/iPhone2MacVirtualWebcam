@@ -43,6 +43,7 @@ Important implications:
 - A client multiplex group briefly reports `waiting` before `ready`; `QUICClientConnection` only reports waits longer than 2 s.
 - On iOS 18, `NWConnectionGroup(with: NWMultiplexGroup(to: .service(...)))` traps (EXC_BREAKPOINT). `QUICClientConnection` resolves the Bonjour name with a UDP `NWConnection` first and opens the group to the resolved address. Check transport changes on an iOS 18 simulator, not only macOS 26.
 - The TCP transport (tests) carries the same control stream.
+- Transport's connection and listener adapters are checked `Sendable`: mutable state sits in a `Mutex`, and Network.framework objects are `Sendable` themselves. The only `@unchecked Sendable` is `FrameStreamServerState` (Combine subjects aren't marked `Sendable`).
 - The Android sender uses the same protocol: Kwik (pure Java) for the QUIC control stream with the same ALPN and Bonjour `_cam2mac._udp`, and WebRTC for video. Kwik has no custom trust manager, so Android checks the pinned fingerprint right after the handshake, before sending any secret. Android can't use AWDL. Its camera frames go through `GlFrameRenderer` (rotation, mirroring, crop) into a WebRTC `SurfaceTextureHelper` surface.
 - `PairingHello.currentVersion` is 4 (2: frames moved to datagrams; 3: HEVC; 4: video moved to WebRTC); mismatched apps are rejected with a version error.
 
