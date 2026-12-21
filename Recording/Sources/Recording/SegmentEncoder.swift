@@ -1,6 +1,6 @@
-@preconcurrency import AVFoundation
+import AVFoundation
 import CoreMedia
-import os
+import Synchronization
 import UniformTypeIdentifiers
 
 /// Encodes the phone's video and audio once, into fragmented-MP4 segments for every consumer.
@@ -11,9 +11,9 @@ import UniformTypeIdentifiers
 /// is continuous whether or not the phone sends audio. Frames arriving while the writer is busy are dropped, never
 /// waited for. Each consumer gets the segments through its own unbounded stream, so a slow one delays only itself.
 ///
-/// `appendVideo` is synchronous (it's called from the frame pipeline); the writer's state lives behind a lock, and
-/// appending to a real-time `AVAssetWriterInput` doesn't block. AVFoundation's writer objects and CMSampleBuffer aren't
-/// `Sendable`, so the lock holds them as unchecked state: they're only touched while it's held.
+/// `appendVideo` is synchronous (it's called from the frame pipeline); the writer's state lives behind a `Mutex`, and
+/// appending to a real-time `AVAssetWriterInput` doesn't block. AVFoundation's writer objects aren't `Sendable`; the
+/// `Mutex` keeps them in its own isolation region, so the compiler checks they never escape it.
 public final class SegmentEncoder: Sendable {
     public static let videoBitRate = 6_000_000
     public static let audioBitRate = 128_000
@@ -23,7 +23,7 @@ public final class SegmentEncoder: Sendable {
     private let pump = AudioPump()
     private let segments: SegmentDelegate
     private let deliveries: [Task<Void, Never>]
-    private let state = OSAllocatedUnfairLock(uncheckedState: WriterState())
+    private let state = Mutex(WriterState())
 
     public init(consumers: [any SegmentConsumer]) {
         var continuations = [AsyncStream<MediaSegment>.Continuation]()
@@ -45,10 +45,10 @@ public final class SegmentEncoder: Sendable {
     /// Appends an effect-processed frame (PTS on the host clock). Returns at once. The frame is only read, so the
     /// caller may hand the same frame to other readers (the virtual camera).
     public func appendVideo(_ sampleBuffer: CMSampleBuffer) {
-        // A ready CMSampleBuffer is immutable and CoreMedia allows reading it from any thread.
-        state.withLockUnchecked { state in
+        let frame = SharedFrame(buffer: sampleBuffer)
+        state.withLock { state in
             // Started and stored under one lock, so `finish` always finds the loop to cancel.
-            if state.appendVideo(sampleBuffer, delegate: segments) {
+            if state.appendVideo(frame.buffer, delegate: segments) {
                 state.audioLoop = Task { [weak self] in
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .milliseconds(10))
@@ -68,7 +68,7 @@ public final class SegmentEncoder: Sendable {
     /// Finishes the last segment, then every consumer.
     public func finish() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            state.withLockUnchecked { state in
+            state.withLock { state in
                 state.finish(pump: pump) { continuation.resume() }
             }
         }
@@ -79,11 +79,20 @@ public final class SegmentEncoder: Sendable {
     }
 
     private func writeAudio() {
-        state.withLockUnchecked { $0.writeAudio(upTo: CMClockGetTime(CMClockGetHostTimeClock()), pump: pump) }
+        state.withLock { $0.writeAudio(upTo: CMClockGetTime(CMClockGetHostTimeClock()), pump: pump) }
     }
 }
 
-/// The writer and its inputs; only touched while `SegmentEncoder`'s lock is held.
+/// A frame the writer keeps while the caller hands the same frame to other readers (the virtual camera).
+///
+/// `@unchecked` because CoreMedia marks `CMSampleBuffer` non-`Sendable`, and the caller keeps the frame, so it can't be
+/// passed as `sending` into the writer's `Mutex`. A ready sample buffer is immutable, CoreMedia allows reading it from
+/// any thread, and neither side changes it.
+private struct SharedFrame: @unchecked Sendable {
+    let buffer: CMSampleBuffer
+}
+
+/// The writer and its inputs; only reachable through `SegmentEncoder`'s `Mutex`.
 private struct WriterState {
     var writer: AVAssetWriter?
     var videoInput: AVAssetWriterInput?
