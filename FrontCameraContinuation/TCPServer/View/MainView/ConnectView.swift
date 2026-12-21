@@ -11,6 +11,7 @@ struct ConnectView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var viewModel: ConnectViewModel
     @State private var isStreamURLRevealed = false
+    @AppStorage("macRecordingSectionExpanded") private var isRecordingExpanded = false
 
     private var palette: ConnectViewPalette {
         ConnectViewPalette(colorScheme: colorScheme)
@@ -296,10 +297,58 @@ struct ConnectView: View {
 
     private var recordingSection: some View {
         VStack(alignment: .leading, spacing: ConnectViewLayout.actionSpacing) {
-            Text("Recording & Streaming")
-                .font(.headline.weight(.semibold))
+            Button {
+                withAnimation(.snappy) { isRecordingExpanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .rotationEffect(.degrees(isRecordingExpanded ? 90 : 0))
+                    Text("Recording & Streaming")
+                        .font(.headline.weight(.semibold))
+                    Spacer()
+                    if !isRecordingExpanded {
+                        Text(enabledOutputsSummary)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                }
                 .foregroundStyle(palette.primaryText)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isRecordingExpanded ? "Expanded" : "Collapsed")
+            .help(isRecordingExpanded ? "Hide recording and streaming options" : "Show recording and streaming options")
 
+            if isRecordingExpanded {
+                recordingOptions
+            }
+
+            if let summary = recordingSummary {
+                Label(summary, systemImage: "record.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.successColor)
+            }
+
+            if let error = viewModel.recordingStatus.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            }
+        }
+    }
+
+    /// Which outputs are on, shown next to the collapsed header.
+    private var enabledOutputsSummary: String {
+        var outputs = [String]()
+        if viewModel.saveToFile { outputs.append("File") }
+        if viewModel.serveHLS { outputs.append("HLS") }
+        if viewModel.streamWithFFmpeg { outputs.append("FFmpeg") }
+        return outputs.isEmpty ? "Off" : outputs.joined(separator: " · ")
+    }
+
+    private var recordingOptions: some View {
+        VStack(alignment: .leading, spacing: ConnectViewLayout.actionSpacing) {
             Text("Changes apply from the next phone connection.")
                 .font(.footnote)
                 .foregroundStyle(palette.secondaryText)
@@ -346,18 +395,6 @@ struct ConnectView: View {
             }
 
             ffmpegSection
-
-            if let summary = recordingSummary {
-                Label(summary, systemImage: "record.circle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.successColor)
-            }
-
-            if let error = viewModel.recordingStatus.error {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(palette.cautionColor)
-            }
         }
     }
 
