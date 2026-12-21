@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// Encodes the phone's video and audio once, into fragmented-MP4 segments for every consumer.
 ///
-/// `AVAssetWriter` runs in its HLS segment mode (no output file): H.264 + AAC, a segment about every second, each
+/// `AVAssetWriter` runs in its HLS segment mode (no output file): H.264 + AAC, a segment about every half second, each
 /// starting with a keyframe. The session starts at the first video frame. From then on a 10 ms loop appends audio
 /// from an `AudioPump` (phone samples or silence), timed from the first frame on the host clock, so the audio track
 /// is continuous whether or not the phone sends audio. Frames arriving while the writer is busy are dropped, never
@@ -17,7 +17,7 @@ import UniformTypeIdentifiers
 public final class SegmentEncoder: Sendable {
     public static let videoBitRate = 6_000_000
     public static let audioBitRate = 128_000
-    static let segmentInterval = CMTime(value: 1, timescale: 1)
+    static let segmentInterval = CMTime(value: 1, timescale: 2) // 0.5 s: outputs lag live by about this much
     static let audioChunkFrames = 480 // 10 ms
 
     private let pump = AudioPump()
@@ -146,7 +146,7 @@ private struct WriterState {
             AVVideoHeightKey: CVPixelBufferGetHeight(imageBuffer),
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: SegmentEncoder.videoBitRate,
-                AVVideoMaxKeyFrameIntervalDurationKey: 1,
+                AVVideoMaxKeyFrameIntervalDurationKey: SegmentEncoder.segmentInterval.seconds, // each segment starts on a keyframe
                 AVVideoExpectedSourceFrameRateKey: 30,
             ],
         ])

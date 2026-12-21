@@ -19,7 +19,7 @@ public actor HLSPlaylistWriter: SegmentConsumer {
         queue.asUnownedSerialExecutor()
     }
 
-    public init(directory: URL, windowSize: Int = 6) throws {
+    public init(directory: URL, windowSize: Int = 12) throws { // 12 × 0.5 s ≈ 6 s
         self.directory = directory
         self.windowSize = windowSize
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

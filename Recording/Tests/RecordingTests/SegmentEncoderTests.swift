@@ -13,9 +13,10 @@ struct SegmentEncoderTests {
         let segments = await consumer.segments
         #expect(segments.first?.kind == .initialization)
         let media = segments.dropFirst()
-        #expect(media.count >= 2)
+        // Half-second pieces keep the forwarded and HLS streams close to live.
+        #expect(media.count >= 5)
         #expect(media.allSatisfy { $0.kind == .media })
-        #expect(media.allSatisfy { ($0.duration ?? 0) > 0 && ($0.duration ?? 9) <= 1.1 })
+        #expect(media.allSatisfy { ($0.duration ?? 0) > 0 && ($0.duration ?? 9) <= 0.6 })
         #expect(await consumer.isFinished)
     }
 

@@ -202,7 +202,7 @@ The iPhone app includes a local preview so you can frame the shot before or duri
 The `Recording & Streaming` section of `Cam2Mac.app` has three checkboxes. They apply from the next phone connection, and you can turn on any combination: the video is encoded once (H.264 + AAC, with the background effect) and shared by all of them.
 
 - **Save to file**: an MP4 per phone connection in `~/Movies/Cam2Mac` (`Show in Finder` opens it). The file stays playable even if the app quits mid-recording.
-- **Local network stream (HLS)**: plays in Safari, QuickTime, VLC or any HLS player on your network at `http://<your-mac>.local:8080/live.m3u8` (the app shows the address, with a copy button). About 3–6 seconds behind live. No password: anyone on the network can watch while it's on.
+- **Local network stream (HLS)**: plays in Safari, QuickTime, VLC or any HLS player on your network at `http://<your-mac>.local:8080/live.m3u8` (the app shows the address, with a copy button). About 2–4 seconds behind live (players buffer a few segments). No password: anyone on the network can watch while it's on.
 - **Stream with FFmpeg**: forwards the stream without re-encoding to a URL:
   - `rtmp://` / `rtmps://` (YouTube, Twitch, OBS, nginx-rtmp…), e.g. `rtmp://a.rtmp.youtube.com/live2/<stream key>`
   - `rtp://host:port` (MPEG-TS over RTP, e.g. `rtp://192.168.1.20:5004`, play with `vlc rtp://@:5004`)
