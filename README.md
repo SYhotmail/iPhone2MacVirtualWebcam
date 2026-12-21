@@ -55,6 +55,7 @@ FrontCameraContinuation/
 android/                     Android sender app
 Transport/                   shared QUIC control channel and pairing (Swift package)
 Media/                       shared WebRTC sender/receiver (Swift package)
+Recording/                   Mac recording, HLS and FFmpeg streaming (Swift package)
 AudioDriver/                 Cam2Mac Microphone virtual audio device
 scripts/
   install_cam2mac_app.sh
@@ -195,6 +196,26 @@ The Mac app shows:
 4. Tap `Start Stream`
 
 The iPhone app includes a local preview so you can frame the shot before or during streaming.
+
+### Recording and Streaming
+
+The `Recording & Streaming` section of `Cam2Mac.app` has three checkboxes. They apply from the next phone connection, and you can turn on any combination: the video is encoded once (H.264 + AAC, with the background effect) and shared by all of them.
+
+- **Save to file**: an MP4 per phone connection in `~/Movies/Cam2Mac` (`Show in Finder` opens it). The file stays playable even if the app quits mid-recording.
+- **Local network stream (HLS)**: plays in Safari, QuickTime, VLC or any HLS player on your network at `http://<your-mac>.local:8080/live.m3u8` (the app shows the address, with a copy button). About 2–4 seconds behind live (players buffer a few segments). No password: anyone on the network can watch while it's on.
+- **Stream with FFmpeg**: forwards the stream without re-encoding to a URL:
+  - `rtmp://` / `rtmps://` (YouTube, Twitch, OBS, nginx-rtmp…), e.g. `rtmp://a.rtmp.youtube.com/live2/<stream key>`
+  - `rtp://host:port` (MPEG-TS over RTP, e.g. `rtp://192.168.1.20:5004`, play with `vlc rtp://@:5004`)
+  - `srt://host:port`
+  - `udp://host:port` (MPEG-TS)
+
+  FFmpeg isn't bundled. Install it, for example with Homebrew:
+
+  ```bash
+  brew install ffmpeg
+  ```
+
+  Cam2Mac finds it in `/opt/homebrew/bin` (or `/usr/local/bin` on Intel Macs); after installing, click the refresh button next to the FFmpeg line. The app stays sandboxed, with read-only access to those two Homebrew folders so it can run Homebrew's ffmpeg and its libraries. It shows the FFmpeg version, or what's missing. The URL is kept in your Keychain. If FFmpeg stops (wrong key, server unreachable), the app shows FFmpeg's last error, and the file and HLS outputs carry on.
 
 ### On an Android Phone
 

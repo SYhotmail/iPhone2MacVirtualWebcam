@@ -10,6 +10,8 @@ import SwiftUI
 struct ConnectView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var viewModel: ConnectViewModel
+    @State private var isStreamURLRevealed = false
+    @AppStorage("macRecordingSectionExpanded") private var isRecordingExpanded = false
 
     private var palette: ConnectViewPalette {
         ConnectViewPalette(colorScheme: colorScheme)
@@ -269,6 +271,11 @@ struct ConnectView: View {
                 }
             }
 
+            Divider()
+                .overlay(palette.panelBorder)
+
+            recordingSection
+
             if let text = viewModel.installerNeedsApplicationsMoveTextMessage {
                 Label(text, systemImage: "arrow.up.right.square")
                     .font(.footnote.weight(.semibold))
@@ -286,6 +293,202 @@ struct ConnectView: View {
             RoundedRectangle(cornerRadius: ConnectViewLayout.cardCornerRadius, style: .continuous)
                 .stroke(palette.panelBorder, lineWidth: 1)
         }
+    }
+
+    private var recordingSection: some View {
+        VStack(alignment: .leading, spacing: ConnectViewLayout.actionSpacing) {
+            Button {
+                withAnimation(.snappy) { isRecordingExpanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .rotationEffect(.degrees(isRecordingExpanded ? 90 : 0))
+                    Text("Recording & Streaming")
+                        .font(.headline.weight(.semibold))
+                    Spacer()
+                    if !isRecordingExpanded {
+                        Text(enabledOutputsSummary)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                }
+                .foregroundStyle(palette.primaryText)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isRecordingExpanded ? "Expanded" : "Collapsed")
+            .help(isRecordingExpanded ? "Hide recording and streaming options" : "Show recording and streaming options")
+
+            if isRecordingExpanded {
+                recordingOptions
+            }
+
+            if let summary = recordingSummary {
+                Label(summary, systemImage: "record.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.successColor)
+            }
+
+            if let error = viewModel.recordingStatus.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            }
+        }
+    }
+
+    /// Which outputs are on, shown next to the collapsed header.
+    private var enabledOutputsSummary: String {
+        var outputs = [String]()
+        if viewModel.saveToFile { outputs.append("File") }
+        if viewModel.serveHLS { outputs.append("HLS") }
+        if viewModel.streamWithFFmpeg { outputs.append("FFmpeg") }
+        return outputs.isEmpty ? "Off" : outputs.joined(separator: " · ")
+    }
+
+    private var recordingOptions: some View {
+        VStack(alignment: .leading, spacing: ConnectViewLayout.actionSpacing) {
+            Text("Changes apply from the next phone connection.")
+                .font(.footnote)
+                .foregroundStyle(palette.secondaryText)
+
+            HStack {
+                Toggle(isOn: $viewModel.saveToFile) {
+                    Text("Save to file (with effects)")
+                        .font(.footnote)
+                        .foregroundStyle(palette.primaryText)
+                }
+                .toggleStyle(.checkbox)
+
+                Spacer()
+
+                Button("Show in Finder", systemImage: "folder", action: viewModel.revealRecordings)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+            }
+
+            Toggle(isOn: $viewModel.serveHLS) {
+                Text("Local network stream (HLS)")
+                    .font(.footnote)
+                    .foregroundStyle(palette.primaryText)
+            }
+            .toggleStyle(.checkbox)
+
+            if viewModel.serveHLS {
+                HStack(spacing: 6) {
+                    Text(viewModel.hlsURL)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(palette.secondaryText)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Button("Copy", systemImage: "doc.on.doc", action: viewModel.copyHLSURL)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(palette.secondaryText)
+                        .help("Copy the stream address")
+                }
+                .padding(.leading, 20)
+            }
+
+            ffmpegSection
+        }
+    }
+
+    /// "Recording — <file> · HLS on" while a phone streams with an output on.
+    private var ffmpegSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: $viewModel.streamWithFFmpeg) {
+                Text("Stream with FFmpeg (RTMP, RTP, SRT, UDP)")
+                    .font(.footnote)
+                    .foregroundStyle(palette.primaryText)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(viewModel.ffmpegCapabilities == nil && !viewModel.streamWithFFmpeg)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("FFmpeg: \(viewModel.ffmpegDescription)")
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+
+                    Spacer()
+
+                    Button("Check Again", systemImage: "arrow.clockwise") {
+                        viewModel.checkFFmpeg(refresh: true)
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+                    .help("Check FFmpeg again")
+                }
+
+                HStack(spacing: 6) {
+                    Group {
+                        if isStreamURLRevealed {
+                            TextField("rtmp://server/app/stream-key", text: $viewModel.streamURL)
+                        } else {
+                            SecureField("rtmp://server/app/stream-key", text: $viewModel.streamURL)
+                        }
+                    }
+                    .font(.caption.monospaced())
+                    .textFieldStyle(.roundedBorder)
+
+                    Button(isStreamURLRevealed ? "Hide" : "Show",
+                           systemImage: isStreamURLRevealed ? "eye.slash" : "eye") {
+                        isStreamURLRevealed.toggle()
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.secondaryText)
+                    .help(isStreamURLRevealed ? "Hide the URL" : "Show the URL")
+                }
+
+                if !viewModel.streamURL.isEmpty && !viewModel.isStreamURLValid {
+                    Text("Use an rtmp, rtmps, rtp, srt or udp URL with a host.")
+                        .font(.caption)
+                        .foregroundStyle(palette.cautionColor)
+                } else if !viewModel.ffmpegMissing.isEmpty {
+                    Text("This FFmpeg lacks \(viewModel.ffmpegMissing.joined(separator: ", ")).")
+                        .font(.caption)
+                        .foregroundStyle(palette.cautionColor)
+                }
+            }
+            .padding(.leading, 20)
+
+            switch viewModel.recordingStatus.ffmpeg {
+            case .unavailable(let reason):
+                Label("FFmpeg didn't start: \(reason)", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            case .failed(let reason):
+                Label("FFmpeg stopped: \(reason)", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(palette.cautionColor)
+            case .streaming, nil:
+                EmptyView()
+            }
+        }
+    }
+
+    private var recordingSummary: String? {
+        let status = viewModel.recordingStatus
+        var parts = [String]()
+        if let fileURL = status.fileURL {
+            parts.append("Recording — \(fileURL.lastPathComponent)")
+        }
+        if status.isServingHLS {
+            parts.append("HLS on")
+        }
+        if case .streaming(let destination) = status.ffmpeg {
+            parts.append("FFmpeg → \(destination)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var statusCard: some View {

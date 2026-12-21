@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import Observation
+import Recording
 import Transport
 import UniformTypeIdentifiers
 
@@ -12,6 +13,7 @@ final class ConnectViewModel {
         static let videoEffectOption = "macVideoEffectOption"
         static let backgroundImagePath = "macBackgroundImagePath"
         static let autoStartReceiver = "macAutoStartReceiver"
+        static let recordingSettings = "macRecordingSettings"
     }
 
     let listenPort: UInt16
@@ -32,6 +34,8 @@ final class ConnectViewModel {
     private(set) var microphoneLevel: Float?
     /// The Cam2Mac Microphone driver is installed, so other apps can record the phone.
     private(set) var isMicrophoneDriverInstalled = MicrophoneFeed.isDriverInstalled
+    /// What recording and streaming are doing for the current phone stream.
+    private(set) var recordingStatus = RecordingStatus()
     /// Non-nil while the pairing QR sheet is shown.
     var pairingInvitation: PairingInvitation?
 
@@ -71,6 +75,11 @@ final class ConnectViewModel {
     private var animatedHelp = false
 
     @ObservationIgnored
+    private var recordingStatusTask: Task<Void, Never>? {
+        didSet { oldValue?.cancel() }
+    }
+
+    @ObservationIgnored
     private var cancellables = Set<AnyCancellable>()
 
     var autoStartReceiver: Bool {
@@ -80,6 +89,53 @@ final class ConnectViewModel {
             }
             defaults.set(autoStartReceiver, forKey: Constants.autoStartReceiver)
         }
+    }
+
+    /// Save the phone's video (with the effect) and audio to `~/Movies/Cam2Mac`, from the next phone stream.
+    var saveToFile: Bool {
+        didSet { updateRecordingSettings { $0.saveToFile = saveToFile } }
+    }
+
+    /// Serve the phone's stream to the local network as HLS, from the next phone stream.
+    var serveHLS: Bool {
+        didSet { updateRecordingSettings { $0.serveHLS = serveHLS } }
+    }
+
+    var hlsURL: String {
+        manager.recording.hlsURL
+    }
+
+    /// Push the phone's stream through the installed FFmpeg to `streamURL`, from the next phone stream.
+    var streamWithFFmpeg: Bool {
+        didSet { updateRecordingSettings { $0.streamWithFFmpeg = streamWithFFmpeg } }
+    }
+
+    /// Where FFmpeg streams to (kept in the Keychain).
+    var streamURL: String {
+        didSet {
+            guard oldValue != streamURL else { return }
+            StreamURLStore.save(streamURL)
+            manager.recording.streamTarget = StreamTarget(streamURL)
+        }
+    }
+
+    var isStreamURLValid: Bool {
+        StreamTarget(streamURL) != nil
+    }
+
+    /// The installed FFmpeg's version, or why it can't be used.
+    private(set) var ffmpegDescription = "Checking…"
+    private(set) var ffmpegCapabilities: FFmpegCapabilities?
+
+    /// What the installed FFmpeg lacks for the current URL.
+    var ffmpegMissing: [String] {
+        guard let ffmpegCapabilities, let target = StreamTarget(streamURL) else { return [] }
+        return ffmpegCapabilities.missing(for: target)
+    }
+
+    @ObservationIgnored
+    private var ffmpegCheckTask: Task<Void, Never>? {
+        didSet { oldValue?.cancel() }
     }
 
     var videoEffectOption: VideoEffectOption? {
@@ -111,6 +167,16 @@ final class ConnectViewModel {
         videoEffectOption = savedOption
         manager.setVideoEffect(savedOption?.effect)
 
+        let recordingSettings = defaults.data(forKey: Constants.recordingSettings)
+            .flatMap { try? JSONDecoder().decode(RecordingSettings.self, from: $0) } ?? RecordingSettings()
+        manager.recording.settings = recordingSettings
+        saveToFile = recordingSettings.saveToFile
+        serveHLS = recordingSettings.serveHLS
+        streamWithFFmpeg = recordingSettings.streamWithFFmpeg
+        let savedStreamURL = StreamURLStore.load() ?? ""
+        streamURL = savedStreamURL
+        manager.recording.streamTarget = StreamTarget(savedStreamURL)
+
         // Load auto-start setting
         autoStartReceiver = defaults.bool(forKey: Constants.autoStartReceiver)
 
@@ -119,6 +185,8 @@ final class ConnectViewModel {
             setBackgroundImage(at: URL(fileURLWithPath: imagePath))
         }
 
+        // Left by builds that asked for the Homebrew folder in an open panel (the sandbox can't run what's picked there).
+        defaults.removeObject(forKey: "macFFmpegBookmark")
         bind()
     }
 
@@ -484,12 +552,71 @@ final class ConnectViewModel {
         manager.pairingAuthority.remove(clientID: client.id)
     }
 
+    /// Shows the current (or last) recording in Finder, or the recordings folder.
+    func revealRecordings() {
+        if let fileURL = recordingStatus.fileURL, FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL.resolvingSymlinksInPath()])
+        } else {
+            let directory = RecordingController.recordingsDirectory
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(directory.resolvingSymlinksInPath())
+        }
+    }
+
+    /// Finds Homebrew's FFmpeg and checks what it can do; `refresh` probes again (e.g. after `brew upgrade`).
+    func checkFFmpeg(refresh: Bool = false) {
+        let executable = RecordingController.installedFFmpeg()
+        manager.recording.ffmpegExecutable = executable
+        guard let executable else {
+            ffmpegCapabilities = nil
+            ffmpegDescription = RecordingController.ffmpegNotInstalled
+            return
+        }
+        ffmpegDescription = "Checking…"
+        ffmpegCheckTask = Task { [weak self, recording = manager.recording] in
+            let result: Result<FFmpegCapabilities, FFmpegProbeError>
+            do throws(FFmpegProbeError) {
+                result = .success(try await recording.probeFFmpeg(executable, refresh: refresh))
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled, let self else { return }
+            switch result {
+            case .success(let capabilities):
+                ffmpegCapabilities = capabilities
+                ffmpegDescription = capabilities.version
+            case .failure(let error):
+                ffmpegCapabilities = nil
+                ffmpegDescription = RecordingController.describe(error)
+            }
+        }
+    }
+
+    private func updateRecordingSettings(_ change: (inout RecordingSettings) -> Void) {
+        var settings = manager.recording.settings
+        change(&settings)
+        manager.recording.settings = settings
+        defaults.set(try? JSONEncoder().encode(settings), forKey: Constants.recordingSettings)
+    }
+
+    func copyHLSURL() {
+        pasteboard.clearContents()
+        pasteboard.setString(hlsURL, forType: .string)
+    }
+
     func copyConnectionAddress() {
         pasteboard.clearContents()
         pasteboard.setString(addressText, forType: .string)
     }
 
     private func bind() {
+        checkFFmpeg()
+        recordingStatusTask = Task { [weak self, updates = manager.recording.statusUpdates] in
+            for await status in updates {
+                self?.recordingStatus = status
+            }
+        }
+
         manager.listenerStatusPublisher
             .sink { [unowned self] value in
                 self.listenerStatus = value
@@ -555,6 +682,8 @@ final class ConnectViewModel {
     deinit {
         networkAddressTask = nil
         pairingExpiryTask = nil
+        recordingStatusTask = nil
+        ffmpegCheckTask = nil
         unbind()
     }
 }
