@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 @preconcurrency import LiveKitWebRTC
+import Synchronization
 
 /// Wires the sender's microphone into WebRTC's audio engine (the `.audioEngine` audio device module).
 ///
@@ -8,9 +9,10 @@ import Foundation
 /// `.playAndRecord`/`.videoChat` and activates the session just before the engine starts recording,
 /// and deactivates it when the engine is disabled. With `testTone` the engine renders offline and a
 /// sine tone replaces the microphone (tests on a Mac without microphone access).
-final class SenderAudioEngine: NSObject, LKRTCAudioDeviceModuleDelegate, @unchecked Sendable {
+final class SenderAudioEngine: NSObject, LKRTCAudioDeviceModuleDelegate, Sendable {
     private let testTone: Double?
-    private var toneNode: AVAudioSourceNode?
+    /// The test tone, while the engine is configured.
+    private let toneNode = Mutex<AVAudioSourceNode?>(nil)
 
     init(testTone: Double?) {
         self.testTone = testTone
@@ -64,7 +66,7 @@ final class SenderAudioEngine: NSObject, LKRTCAudioDeviceModuleDelegate, @unchec
             let node = Self.makeTone(frequency: testTone, format: format)
             engine.attach(node)
             engine.connect(node, to: destination, format: format)
-            toneNode = node
+            toneNode.withLock { $0 = node }
         }
         return 0
     }
@@ -78,9 +80,8 @@ final class SenderAudioEngine: NSObject, LKRTCAudioDeviceModuleDelegate, @unchec
     }
 
     func audioDeviceModule(_ module: LKRTCAudioDeviceModule, willReleaseEngine engine: AVAudioEngine) -> Int {
-        if let toneNode {
-            engine.detach(toneNode)
-            self.toneNode = nil
+        if let node = toneNode.withLock({ $0.take() }) {
+            engine.detach(node)
         }
         return 0
     }

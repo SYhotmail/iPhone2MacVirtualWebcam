@@ -2,6 +2,7 @@ import AVFAudio
 import CoreMedia
 import CoreVideo
 import Foundation
+import Synchronization
 import Testing
 import Transport
 @testable import Media
@@ -138,20 +139,22 @@ private struct ReceivedAudio: Sendable {
     let sampleRate: Double
 }
 
-private final class Loopback: @unchecked Sendable {
+private final class Loopback: Sendable {
     let received = Collector<ReceivedFrame>()
     let audio = Collector<ReceivedAudio>()
     private let senderStateLog = Collector<MediaSessionState>()
     private let receiverStateLog = Collector<MediaSessionState>()
-    private(set) var sender: MediaSender!
-    private(set) var receiver: MediaReceiver!
+    let sender: MediaSender
+    let receiver: MediaReceiver
 
     var senderStates: [MediaSessionState] { senderStateLog.snapshot() }
     var receiverStates: [MediaSessionState] { receiverStateLog.snapshot() }
 
     init() {
+        let toSender = Forwarder<MediaSender>()
+        let toReceiver = Forwarder<MediaReceiver>()
         receiver = MediaReceiver(
-            onSignal: { [weak self] message in self?.sender.handle(Self.wire(message)) },
+            onSignal: { message in toSender.target?.handle(Self.wire(message)) },
             onStateChanged: { [receiverStateLog] in receiverStateLog.append($0) },
             onFrame: { [received] buffer in
                 received.append(ReceivedFrame(
@@ -167,9 +170,11 @@ private final class Loopback: @unchecked Sendable {
         )
         sender = MediaSender(
             testTone: 440,
-            onSignal: { [weak self] message in self?.receiver.handle(Self.wire(message)) },
+            onSignal: { message in toReceiver.target?.handle(Self.wire(message)) },
             onStateChanged: { [senderStateLog] in senderStateLog.append($0) }
         )
+        toSender.target = sender
+        toReceiver.target = receiver
     }
 
     func stop() {
@@ -196,13 +201,22 @@ private final class Loopback: @unchecked Sendable {
     }
 }
 
-private final class Collector<Element: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var elements = [Element]()
-    var count: Int { lock.withLock { elements.count } }
-    func append(_ element: Element) { lock.withLock { elements.append(element) } }
-    func snapshot() -> [Element] { lock.withLock { elements } }
-    func reset() { lock.withLock { elements.removeAll() } }
+private final class Collector<Element: Sendable>: Sendable {
+    private let elements = Mutex([Element]())
+    var count: Int { elements.withLock { $0.count } }
+    func append(_ element: Element) { elements.withLock { $0.append(element) } }
+    func snapshot() -> [Element] { elements.withLock { $0 } }
+    func reset() { elements.withLock { $0.removeAll() } }
+}
+
+/// A weak link between the loopback's two ends, which signal each other.
+private final class Forwarder<Target: AnyObject & Sendable>: Sendable {
+    private struct Weak { weak var target: Target? }
+    private let link = Mutex(Weak())
+    var target: Target? {
+        get { link.withLock { $0.target } }
+        set { link.withLock { $0.target = newValue } }
+    }
 }
 
 private func makeFrame(index: Int, noise: Bool = false) -> CVPixelBuffer? {

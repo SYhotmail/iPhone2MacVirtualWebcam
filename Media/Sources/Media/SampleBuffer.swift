@@ -2,6 +2,10 @@ import CoreMedia
 import QuartzCore
 
 /// A `CMSampleBuffer` handed across concurrency domains; the buffer itself is never mutated.
+///
+/// `@unchecked` because CoreMedia marks `CMSampleBuffer`'s `Sendable` conformance unavailable
+/// (its attachments are mutable), and the buffer must cross from the receiver to the virtual
+/// camera sink. Wrapped buffers are finished: nobody changes them or their attachments afterwards.
 public struct SendableSampleBuffer: @unchecked Sendable {
     public let value: CMSampleBuffer
 
